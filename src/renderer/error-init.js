@@ -1,0 +1,1 @@
+window.__jsErrors=[];window.addEventListener('error',function(e){window.__jsErrors.push(String(e.message||e));});window.addEventListener('unhandledrejection',function(e){window.__jsErrors.push('unhandled:'+String(e.reason&&e.reason.message||e.reason));});

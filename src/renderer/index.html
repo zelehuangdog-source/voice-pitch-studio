@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self';">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实时变调助手</title>
+<script src="error-init.js"></script>
+<script src="tailwind.js"></script>
+<script src="tailwind.config.js"></script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="flex items-center justify-center px-3 py-8 sm:py-10">
+
+<div id="winShell" class="win-shell w-full" style="max-width:920px;">
+
+  <div class="win-titlebar">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <div class="app-icon" style="width:22px;height:22px;background:#f4f4f5;color:#18181b;">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>
+      </div>
+      <span class="text-[13px] font-semibold tracking-tight">实时变调助手</span>
+      <span class="mx-1 text-muted-foreground" style="opacity:.35;">|</span>
+      <div class="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+        <span class="dot dot-ok" id="connDot"></span><span id="connText">引擎运行中</span>
+      </div>
+    </div>
+    <div class="flex items-center gap-0.5">
+      <button type="button" id="openSettingsBtn" class="win-ctrl" title="设置" style="margin-right:6px;"><span data-ic="settings-2"></span></button>
+      <button type="button" id="winMinBtn" class="win-ctrl" title="最小化"><span data-ic="minus"></span></button>
+      <button type="button" id="winMaxBtn" class="win-ctrl" title="最大化 / 还原"><span data-ic="square"></span></button>
+      <button type="button" id="winCloseBtn" class="win-ctrl close" title="关闭到托盘"><span data-ic="x"></span></button>
+    </div>
+  </div>
+
+  <div class="p-4 sm:p-5 flex flex-col gap-4">
+
+    <!-- Main voice card -->
+    <section class="card-x">
+      <!-- Shared top toolbar visible on BOTH pages -->
+      <div class="px-4 sm:px-5 py-3.5 border-b flex items-center justify-between flex-wrap gap-3">
+        <div class="mode-switch" role="tablist" aria-label="主功能切换">
+          <button type="button" id="tabPresetMode" class="mode-tab" role="tab" aria-selected="true"><span data-ic="layers"></span>预设变声</button>
+          <button type="button" id="tabConsoleMode" class="mode-tab" role="tab" aria-selected="false"><span data-ic="sliders-horizontal"></span>调音台</button>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+          <div class="flex items-center gap-2 pr-3">
+            <span class="text-[12.5px] font-medium">开启变声</span>
+            <button type="button" id="mainSwitch" class="switch-x" role="switch" aria-checked="true" aria-label="开启变声"><span class="thumb-x"></span></button>
+          </div>
+          <div class="flex items-center gap-2" title="过滤键盘声、鼠标点击声与风扇底噪，保留人声">
+            <span class="text-[12.5px] font-medium">AI 降噪</span>
+            <button type="button" id="denoiseSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="AI 降噪"><span class="thumb-x"></span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Preset page (default) -->
+      <div id="presetView" class="p-4 sm:p-5">
+        <div class="flex items-center justify-between flex-wrap gap-2 mb-3.5">
+          <span class="text-xs text-muted-foreground">点击卡片立即应用；所选参数会自动同步到「调音台」</span>
+          <span class="text-[11px] text-muted-foreground" id="presetCountText">共 19 个预设</span>
+        </div>
+        <div id="voiceGrid" class="v-grid"></div>
+      </div>
+
+      <!-- Console page (调音台) -->
+      <div id="consoleView" style="display:none;" class="p-4 sm:p-5">
+        <div class="console-bar">
+          <span id="syncTag" class="sync-tag">当前同步预设：原声输出</span>
+          <button type="button" id="proBtn" class="btn btn-outline btn-sm"><span data-ic="sliders-horizontal"></span><span>专业调音台</span></button>
+        </div>
+
+        <!-- Default: only pitch controls -->
+        <div class="rounded-lg border p-4 bg-muted/20">
+          <div class="flex items-end justify-between flex-wrap gap-3 mb-4">
+            <div class="flex items-baseline gap-2.5">
+              <input id="consolePitchNum" type="number" inputmode="decimal" step="0.1" min="-12" max="12" value="0.0" class="pitch-num-input mono-num" title="点击输入具体音调数值，回车确认" aria-label="音调半音数值输入">
+              <span class="text-xs text-muted-foreground">音调（半音）· 可直接输入数值</span>
+            </div>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <button type="button" class="btn btn-outline btn-xs mono-num" data-nudge="-1">-1</button>
+              <button type="button" class="btn btn-outline btn-xs mono-num" data-nudge="-0.1">-0.1</button>
+              <button type="button" id="consoleResetBtn" class="btn btn-ghost btn-xs mono-num">全部归零</button>
+              <button type="button" class="btn btn-outline btn-xs mono-num" data-nudge="0.1">+0.1</button>
+              <button type="button" class="btn btn-outline btn-xs mono-num" data-nudge="1">+1</button>
+            </div>
+          </div>
+          <div id="mainPitchSliderEl"></div>
+          <div class="flex justify-between text-[11px] text-muted-foreground mono-num mt-1">
+            <span>-12 半音</span><span>-6</span><span class="text-foreground">0 原调</span><span>+6</span><span>+12 半音</span>
+          </div>
+        </div>
+
+        <!-- Pro console (expanded via 专业调音台 button) -->
+        <div id="proPanelWrap" style="display:none;">
+          <div class="flex items-center justify-between mt-4 mb-1 text-xs text-muted-foreground">
+            <span>高级音色与空间参数（可拖滑块或直接输入数字）</span>
+            <span>全部实时生效</span>
+          </div>
+          <div id="proGrid" class="pro-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Input / output devices with live level meters -->
+    <section class="card-x">
+      <div class="p-4 sm:p-5">
+        <div class="text-[14px] font-semibold mb-3.5">设备</div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+          <div>
+            <div class="dev-label-row">
+              <span>输入设备</span>
+              <button type="button" id="refreshDevBtn" class="btn btn-ghost btn-xs" style="height:22px;padding:0 7px;">刷新</button>
+            </div>
+            <div class="select-wrap">
+              <select id="inMicSelect" class="input-x dev-select"><option value="">跟随系统</option></select>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </div>
+            <div class="rounded-lg border p-3 bg-muted/20 mt-3">
+              <div class="flex items-center justify-between text-xs"><span class="text-muted-foreground">录制音量</span><span id="inVuDb" class="mono-num text-xs font-semibold">-- dB</span></div>
+              <div class="vu-bars flat" id="inVuBars" style="margin:6px 0 4px;"><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg r"></div><div class="vu-seg r"></div><div class="vu-seg r"></div><div class="vu-seg r"></div></div>
+              <div class="text-[11px] text-muted-foreground truncate" id="inVuStatus">正在检测输入音量…</div>
+            </div>
+          </div>
+          <div>
+            <div class="dev-label-row"><span>输出设备</span></div>
+            <div class="select-wrap">
+              <select id="outSpkSelect" class="input-x dev-select"><option value="">跟随系统</option></select>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </div>
+            <div class="rounded-lg border p-3 bg-muted/20 mt-3">
+              <div class="flex items-center justify-between text-xs"><span class="text-muted-foreground">播放音量</span><span id="outVuDb" class="mono-num text-xs font-semibold">-- dB</span></div>
+              <div class="vu-bars flat" id="outVuBars" style="margin:6px 0 4px;"><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg g"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg y"></div><div class="vu-seg r"></div><div class="vu-seg r"></div><div class="vu-seg r"></div><div class="vu-seg r"></div></div>
+              <div class="text-[11px] text-muted-foreground truncate" id="outVuStatus">正在检测输出音量…</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="vcHintBox" class="vc-hint" style="margin-top:16px;margin-bottom:0;">
+          <div id="vcHintText">要在游戏或 QQ 里把变声当麦克风用：把上方「输出设备」选为虚拟声卡（如 CABLE Input），游戏麦克风选 CABLE Output 即可。</div>
+          <button type="button" id="vcDownloadBtn" class="btn btn-outline btn-xs" style="white-space:nowrap;flex-shrink:0;">下载虚拟声卡</button>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+
+
+<div id="settingsDialog" class="dialog-mask hidden-x">
+  <div class="dialog-box" style="max-width:420px;max-height:88vh;overflow-y:auto;">
+    <div class="flex items-center justify-between mb-4">
+      <div class="text-[15px] font-semibold">设置</div>
+      <button type="button" id="closeSettingsBtn" class="win-ctrl"><span data-ic="x"></span></button>
+    </div>
+    <div class="flex flex-col gap-4">
+      <div class="flex items-center justify-between py-1 border-b pb-4">
+        <div><div class="text-[13px] font-medium">窗口置顶</div><div class="text-[11.5px] text-muted-foreground mt-0.5">保持助手窗口在其它窗口之上</div></div>
+        <button type="button" id="pinSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="窗口置顶"><span class="thumb-x"></span></button>
+      </div>
+
+
+      <div class="flex items-center justify-between py-1 border-b pb-4">
+        <div><div class="text-[13px] font-medium">开机自动启动</div><div class="text-[11.5px] text-muted-foreground mt-0.5">登录 Windows 后自动运行实时变调助手</div></div>
+        <button type="button" id="loginSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="开机自动启动"><span class="thumb-x"></span></button>
+      </div>
+      <div>
+        <div class="text-xs font-semibold text-muted-foreground mb-3">外观主题</div>
+        <div class="flex gap-2 mb-4">
+          <button type="button" id="modeDarkBtn" class="btn btn-secondary btn-sm flex-1"><span data-ic="moon"></span><span>深色</span></button>
+          <button type="button" id="modeLightBtn" class="btn btn-ghost btn-sm flex-1"><span data-ic="sun"></span><span>浅色</span></button>
+        </div>
+        <div class="text-xs text-muted-foreground mb-2">主题色</div>
+        <div class="flex items-center gap-3 mb-4 py-0.5">
+          <button type="button" class="swatch" data-accent="zinc" style="background:#52525b;" title="黑白灰"></button>
+          <button type="button" class="swatch on" data-accent="blue" style="background:#3b82f6;" title="蓝"></button>
+          <button type="button" class="swatch" data-accent="emerald" style="background:#10b981;" title="翠绿"></button>
+          <button type="button" class="swatch" data-accent="orange" style="background:#f97316;" title="橙"></button>
+          <button type="button" class="swatch" data-accent="rose" style="background:#f43f5e;" title="玫红"></button>
+        </div>
+        <div class="text-xs text-muted-foreground mb-2">圆角大小</div>
+        <div class="seg w-full" id="radSeg" style="display:flex;">
+          <button type="button" data-val="0" style="flex:1;">直角</button>
+          <button type="button" data-val="6" style="flex:1;">小圆角</button>
+          <button type="button" data-val="8" class="on" style="flex:1;">适中</button>
+          <button type="button" data-val="12" style="flex:1;">圆润</button>
+        </div>
+      </div>
+    </div>
+<div id="uninstallRow" class="flex items-center justify-between pt-3 border-t hidden-x">
+      <div><div class="text-[13px] font-medium" style="color:#ef4444;">卸载软件</div><div class="text-[11.5px] text-muted-foreground mt-0.5" id="uninstallHint">从当前 Windows 电脑中移除实时变调助手</div></div>
+      <button type="button" id="uninstallBtn" class="btn btn-outline btn-sm" style="color:#ef4444;border-color:rgba(239,68,68,.4);">卸载</button>
+    </div>
+
+    <div class="flex justify-between items-center mt-6 pt-3 border-t">
+    <div class="flex items-center gap-2"><button type="button" id="resetThemeBtn" class="btn btn-ghost btn-xs">恢复默认外观</button><span id="appVersionText" class="text-[11px] text-muted-foreground mono-num"></span></div>
+      <button type="button" id="closeSettingsBtn2" class="btn btn-default btn-sm">完成</button>
+    </div>
+  </div>
+</div>
+
+<div id="toastWrap" class="toast-wrap"></div>
+<script src="rnnoise.js"></script>
+<script src="presets-data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

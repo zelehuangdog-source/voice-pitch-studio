@@ -1,0 +1,75 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build NSIS installer (x64)
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Smoke test packaged Windows executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $app = Get-ChildItem "dist/win-unpacked" -Filter "*.exe" | Where-Object { $_.Name -notlike "*elevate*" } | Select-Object -First 1
+          if (-not $app) {
+            Get-ChildItem "dist/win-unpacked" | Format-Table
+            Write-Error "Packaged executable not found"
+            exit 1
+          }
+          $env:SMOKE_OUT = Join-Path $PWD "smoke-result.json"
+          Write-Host "Running smoke test on: $($app.FullName)"
+          $proc = Start-Process -FilePath $app.FullName -ArgumentList "--smoke-test" -PassThru
+          $finished = $proc.WaitForExit(90000)
+          if (-not $finished) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Write-Error "Smoke test process timed out after 90s"
+            exit 1
+          }
+          if (Test-Path $env:SMOKE_OUT) { Get-Content $env:SMOKE_OUT } else { Write-Error "smoke-result.json missing" }
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "Smoke test failed with exit code $($proc.ExitCode)"
+            exit 1
+          }
+          $json = Get-Content $env:SMOKE_OUT -Raw | ConvertFrom-Json
+          if (-not $json.ok) {
+            Write-Error "Smoke test reported ok=false"
+            exit 1
+          }
+          Write-Host "Windows packaged smoke test passed."
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoicePitchStudio-Setup-x64
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v$VERSION"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" dist/*.exe --title "实时变调助手 $TAG" --notes-file release-notes.md

@@ -53,7 +53,7 @@ function rebuildTrayMenu(voiceOn) {
     { type: 'separator' },
     { label: '显示主界面', click: showMainWindow },
     {
-      label: '开启变声',
+      label: '变声算法',
       type: 'checkbox',
       checked: voiceOn,
       click: () => {
@@ -94,7 +94,7 @@ function createWindow() {
     minHeight: 640,
     frame: false,
     show: false,
-    backgroundColor: '#18181b',
+    backgroundColor: '#ffffff',
     icon: nativeImage.createFromPath(resourcePath('icon.png')),
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload', 'preload.js'),

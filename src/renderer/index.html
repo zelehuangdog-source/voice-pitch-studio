@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self';">
@@ -16,7 +16,7 @@
 
   <div class="win-titlebar">
     <div class="flex items-center gap-2.5 min-w-0">
-      <div class="app-icon" style="width:22px;height:22px;background:#f4f4f5;color:#18181b;">
+      <div class="app-icon" style="width:22px;height:22px;background:#eff6ff;color:#2563eb;">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>
       </div>
       <span class="text-[13px] font-semibold tracking-tight">实时变调助手</span>
@@ -43,14 +43,30 @@
           <button type="button" id="tabPresetMode" class="mode-tab" role="tab" aria-selected="true"><span data-ic="layers"></span>预设变声</button>
           <button type="button" id="tabConsoleMode" class="mode-tab" role="tab" aria-selected="false"><span data-ic="sliders-horizontal"></span>调音台</button>
         </div>
-        <div class="flex items-center gap-2 flex-wrap">
-          <div class="flex items-center gap-2 pr-3">
-            <span class="text-[12.5px] font-medium">开启变声</span>
-            <button type="button" id="mainSwitch" class="switch-x" role="switch" aria-checked="true" aria-label="开启变声"><span class="thumb-x"></span></button>
+        <div class="sw-groups">
+          <div class="sw-group" title="设备通路：输入设备录制与输出设备播放可分别开关">
+            <span class="sw-group-tag">设备通路</span>
+            <div class="sw-item" data-toggle-switch="inRecSwitch" title="启动 / 停止输入设备（麦克风）录制；关闭后释放麦克风">
+              <span class="sw-label">输入录制</span>
+              <button type="button" id="inRecSwitch" class="switch-x" role="switch" aria-checked="true" aria-label="输入录制"><span class="thumb-x"></span></button>
+            </div>
+            <div class="sw-divider"></div>
+            <div class="sw-item" data-toggle-switch="outPlaySwitch" title="启动 / 停止向输出设备播放声音；关闭后输出静音，输入录制不受影响">
+              <span class="sw-label">输出播放</span>
+              <button type="button" id="outPlaySwitch" class="switch-x" role="switch" aria-checked="true" aria-label="输出播放"><span class="thumb-x"></span></button>
+            </div>
           </div>
-          <div class="flex items-center gap-2" title="过滤键盘声、鼠标点击声与风扇底噪，保留人声">
-            <span class="text-[12.5px] font-medium">AI 降噪</span>
-            <button type="button" id="denoiseSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="AI 降噪"><span class="thumb-x"></span></button>
+          <div class="sw-group" title="变声算法：关闭时麦克风原声直通输出（不做变调与音效处理），输入与输出开关不受影响">
+            <div class="sw-item" data-toggle-switch="dspSwitch" title="启动 / 关闭变声算法">
+              <span class="sw-label">变声算法</span>
+              <button type="button" id="dspSwitch" class="switch-x" role="switch" aria-checked="true" aria-label="变声算法"><span class="thumb-x"></span></button>
+            </div>
+          </div>
+          <div class="sw-group" title="过滤键盘声、鼠标点击声与风扇底噪，保留人声">
+            <div class="sw-item" data-toggle-switch="denoiseSwitch">
+              <span class="sw-label">AI 降噪</span>
+              <button type="button" id="denoiseSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="AI 降噪"><span class="thumb-x"></span></button>
+            </div>
           </div>
         </div>
       </div>

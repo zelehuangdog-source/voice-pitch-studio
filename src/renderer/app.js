@@ -28,11 +28,13 @@ const LS_KEY = 'voice_pitch_studio_v2';
 const BASE_PARAMS = { pitch: 0, formant: 0, bass: 0, growl: 0, bright: 0, drive: 0, reverb: 0, decay: 1.8, compress: 0, delay: 0, robot: 0 };
 
 const state = {
-  theme: { mode: 'dark', accent: 'blue', radius: 8 },
+  theme: { mode: 'light', accent: 'blue', radius: 8 },
   mode: 'preset',
   params: { ...BASE_PARAMS },
   selectedPresetId: 'p_origin',
-  voiceOn: true,
+  inRecOn: true,
+  outPlayOn: true,
+  dspOn: true,
   aiDenoise: false,
   proOpen: false,
   alwaysOnTop: false,
@@ -46,9 +48,14 @@ const hadSavedState = (() => {
     const s = JSON.parse(localStorage.getItem(LS_KEY) || 'null');
     if (s) {
       if (s.theme) Object.assign(state.theme, s.theme);
+      // One-time migration from legacy dark default to white default.
+      if (!s.themeLightMigrated) state.theme.mode = 'light';
       if (s.params) Object.assign(state.params, s.params);
       if (s.selectedPresetId && PRESETS.some(p => p.id === s.selectedPresetId)) state.selectedPresetId = s.selectedPresetId;
-      if (typeof s.voiceOn === 'boolean') state.voiceOn = s.voiceOn;
+      if (typeof s.inRecOn === 'boolean') state.inRecOn = s.inRecOn;
+      if (typeof s.outPlayOn === 'boolean') state.outPlayOn = s.outPlayOn;
+      if (typeof s.dspOn === 'boolean') state.dspOn = s.dspOn;
+      else if (typeof s.voiceOn === 'boolean') state.dspOn = s.voiceOn;
       if (typeof s.aiDenoise === 'boolean') state.aiDenoise = s.aiDenoise;
       if (typeof s.alwaysOnTop === 'boolean') state.alwaysOnTop = s.alwaysOnTop;
       if (typeof s.inDeviceId === 'string') state.inDeviceId = s.inDeviceId;
@@ -66,9 +73,12 @@ function saveState() {
   try {
     localStorage.setItem(LS_KEY, JSON.stringify({
       theme: state.theme,
+      themeLightMigrated: true,
       params: state.params,
       selectedPresetId: state.selectedPresetId,
-      voiceOn: state.voiceOn,
+      inRecOn: state.inRecOn,
+      outPlayOn: state.outPlayOn,
+      dspOn: state.dspOn,
       aiDenoise: state.aiDenoise,
       alwaysOnTop: state.alwaysOnTop,
       inDeviceId: state.inDeviceId,
@@ -156,77 +166,86 @@ function makeImpulse(ctx, seconds) {
   return buf;
 }
 
-// Dual-tap WSOLA (waveform-similarity overlap-add) pitch shifter.
-// Read pointers advance at exact pitch ratio; on each staggered hop the starting tap re-anchors within a
-// bounded write-lag band via cross-correlation against the active tap so grains phase-align without comb cancellation or lag drift.
+// Dual-tap WSOLA pitch shifter: two staggered grains alternate every HOP output samples.
+// Each grain fades in over HOP samples then fades out over HOP samples (COLA sum = 1), and every
+// newly launched grain re-anchors inside a lag band fixed behind writeCount so read pointers never
+// drift out of fresh input at any pitch ratio.
 function createPitchCore(getRatio) {
-  const HOP = 512, GRAIN = HOP * 2; // 10.7ms hop at 48kHz, 50% overlap via two staggered taps
+  const HOP = 512;
   const RN = 65536;
   const ringL = new Float32Array(RN), ringR = new Float32Array(RN);
-  // Lag window behind write head (in input samples). For ratio in [0.5, 2], drift per full HOP period is <= 256..512 samples.
-  const LAG_MIN = 3072, LAG_SPAN = 1280; // search band [writeCount - LAG_MIN - LAG_SPAN, writeCount - LAG_MIN]
-  const win = new Float32Array(HOP), invWin = new Float32Array(HOP);
-  for (let i = 0; i < HOP; i++) { const w = 0.5 - 0.5 * Math.cos(Math.PI * i / HOP); win[i] = w; invWin[i] = 1 - w; }
+  // Search band in input samples behind writeCount: [writeCount - LAG_MAX, writeCount - LAG_MIN].
+  const LAG_MIN = 2600, LAG_MAX = 5600; // 54ms..117ms at 48kHz; center lag ~85ms
+  const SEARCH_R = 1024; // +-21.3ms search radius around active grain read pointer (2*R < LAG_MAX-LAG_MIN)
+  const wIn = new Float32Array(HOP), wOut = new Float32Array(HOP), wCorr = new Float32Array(HOP);
+  for (let i = 0; i < HOP; i++) {
+    const s = Math.sin(Math.PI * 0.5 * i / HOP);
+    wIn[i] = s * s;
+    wOut[i] = 1 - wIn[i];
+    wCorr[i] = Math.sin(Math.PI * (i + 0.5) / HOP);
+  }
 
-  let writeCount = 0, primed = false;
-  // Each tap tracks absolute float read position pos, window phase p (0..1, increments 1/HOP per sample).
-  const pos = [0, 0], phase = [0, 0.5];
+  let writeCount = 0, primed = false, activeTap = 0;
+  const pos = [0, 0];
 
   function interp(ring, idx) {
     const i0 = Math.floor(idx), f = idx - i0;
     const i0m = ((i0 % RN) + RN) % RN, i1m = ((i0 + 1) % RN + RN) % RN;
     return ring[i0m] + (ring[i1m] - ring[i0m]) * f;
   }
-  function corrAt(t, cand, ratio, step) {
-    // Compare candidate trajectory against the OTHER tap's trajectory over the next overlap segment (HOP samples).
-    const other = 1 - t;
-    let num = 0, e1 = 0, e2 = 0;
-    for (let i = 0; i < HOP; i += step) {
-      const x = interp(ringL, pos[other] + i * ratio), y = interp(ringL, cand + i * ratio);
-      num += x * y; e1 += x * x; e2 += y * y;
-    }
-    return num / (Math.sqrt(e1 * e2) + 1e-9);
-  }
 
-  function stepHop(outL, outR, off, tReset) {
+  function stepHop(outL, outR, off, nOut) {
     const ratio = getRatio();
-    // Advance output by HOP samples; find best position for tap tReset over the overlap window before emitting.
-    // Over the overlap [0..HOP), tap other has phase [0.5..1) when tReset phase [0..0.5).
-    // Align candidate tReset's positions with other tap's positions at matching output times.
-    const other = 1 - tReset;
-    // Position of other tap at start of this HOP block: pos[other]. We want tap tReset at overlap offset i to be at pos_other_equiv(i).
-    // Compute target trajectory center = pos[other] projected forward/back by half-hop:
-    // At overlap time offset i (0..HOP), other tap is at pos[other] + i*ratio. New tap's window starts at i=0 (phase 0), so candidate head should match other tap's trajectory.
-    const hi = writeCount - LAG_MIN, lo = hi - LAG_SPAN;
-    const refCenter = Math.max(lo, Math.min(hi, pos[other]));
-    let bestC = refCenter, bestS = -Infinity;
+    const tOld = activeTap, tNew = 1 - activeTap;
+    const pOld = pos[tOld];
+
+    // Safe input lag band [loBand, hiBand] anchored to current writeCount.
+    const loBand = writeCount - LAG_MAX, hiBand = writeCount - LAG_MIN;
+    const c = Math.max(loBand + SEARCH_R, Math.min(hiBand - SEARCH_R, pOld));
+    const lo = Math.round(c - SEARCH_R), hi = Math.round(c + SEARCH_R);
+
+    // Reference energy over old grain's overlap trajectory (weighted toward center overlap).
+    let eOld = 0;
+    for (let i = 0; i < HOP; i += 4) {
+      const x = interp(ringL, pOld + i * ratio);
+      eOld += x * x * wCorr[i];
+    }
+
+    let bestC = Math.max(loBand, Math.min(hiBand, Math.round(pOld))), bestS = -Infinity;
     for (let cand = lo; cand <= hi; cand += 4) {
-      const s = corrAt(tReset, cand, ratio, 8) - 0.02 * (Math.abs(cand - refCenter) / LAG_SPAN);
+      let num = 0, e2 = 0;
+      for (let i = 0; i < HOP; i += 4) {
+        const y = interp(ringL, cand + i * ratio), wc = wCorr[i];
+        num += interp(ringL, pOld + i * ratio) * y * wc;
+        e2 += y * y * wc;
+      }
+      const corr = num / (Math.sqrt(eOld * e2) + 1e-9);
+      // Mild penalty on deviation from phase-continuous position pOld to limit hop jumps.
+      const s = corr - 0.015 * (Math.abs(cand - pOld) / SEARCH_R);
       if (s > bestS) { bestS = s; bestC = cand; }
     }
-    // Fine search +-5 integer samples within lag band
     let fineC = bestC; bestS = -Infinity;
-    for (let k = -5; k <= 5; k++) {
+    for (let k = -4; k <= 4; k++) {
       const cand = Math.max(lo, Math.min(hi, bestC + k));
-      const s = corrAt(tReset, cand, ratio, 2);
+      let num = 0, e2 = 0;
+      for (let i = 0; i < HOP; i += 2) {
+        const y = interp(ringL, cand + i * ratio), wc = wCorr[i];
+        num += interp(ringL, pOld + i * ratio) * y * wc;
+        e2 += y * y * wc;
+      }
+      const s = num / (Math.sqrt(eOld * e2) + 1e-9) - 0.015 * (Math.abs(cand - pOld) / SEARCH_R);
       if (s > bestS) { bestS = s; fineC = cand; }
     }
-    pos[tReset] = fineC;
-    // Emit HOP samples with crossfade determined by each tap's phase; advance both taps by ratio per sample.
-    for (let i = 0; i < HOP; i++) {
-      let l = 0, r = 0;
-      for (let t = 0; t < 2; t++) {
-        const sw = Math.sin(Math.PI * phase[t]), w = sw * sw;
-        l += interp(ringL, pos[t]) * w;
-        r += interp(ringR, pos[t]) * w;
-      }
-      outL[off + i] = l; outR[off + i] = r;
-      for (let t = 0; t < 2; t++) {
-        pos[t] += ratio;
-        phase[t] += 1 / HOP;
-        if (phase[t] >= 1) phase[t] -= 1;
-      }
+
+    pos[tNew] = fineC;
+    for (let i = 0; i < nOut; i++) {
+      const wi = wIn[i], wo = wOut[i];
+      outL[off + i] = interp(ringL, pos[tOld]) * wo + interp(ringL, pos[tNew]) * wi;
+      outR[off + i] = interp(ringR, pos[tOld]) * wo + interp(ringR, pos[tNew]) * wi;
+      pos[tOld] += ratio;
+      pos[tNew] += ratio;
     }
+    activeTap = tNew;
   }
 
   return {
@@ -234,18 +253,13 @@ function createPitchCore(getRatio) {
       const n = outL.length;
       for (let i = 0; i < n; i++) { ringL[writeCount % RN] = inL[i]; ringR[writeCount % RN] = inR[i]; writeCount++; }
       if (!primed) {
-        if (writeCount < LAG_MIN + LAG_SPAN + HOP) { outL.fill(0); outR.fill(0); return; }
-        pos[0] = writeCount - LAG_MIN - LAG_SPAN / 2;
-        pos[1] = pos[0]; // pos[1] phase 0.5 mid-grain offset? align initial via search once running
+        if (writeCount < LAG_MAX + HOP + HOP) { outL.fill(0); outR.fill(0); return; }
+        const startPos = writeCount - (LAG_MIN + LAG_MAX) * 0.5;
+        pos[0] = startPos; pos[1] = startPos;
         primed = true;
       }
-      // Process in HOP-size sub-blocks, resetting whichever tap is at phase 0 boundary of this block.
-      // Since taps' phases differ by 0.5, at block start one tap is near phase 0 and the other near phase 0.5.
       for (let off = 0; off < n; off += HOP) {
-        // Determine which tap wrapped/starts a fresh overlap at this boundary: tap whose phase < 0.5
-        const tReset = phase[0] < 0.5 ? 0 : 1;
-        // At boundary phase of tReset is exactly (or very close to) 0 because phases advance 1/HOP per sample and HOP divides block size.
-        stepHop(outL, outR, off, tReset);
+        stepHop(outL, outR, off, Math.min(HOP, n - off));
       }
     }
   };
@@ -267,7 +281,7 @@ let audioCtx = null, rawAnalyser = null, micGainIn = null, micStream = null, mic
 let pitchNode = null, formant1 = null, formant2 = null, bassNode = null, growlNode = null, brightNode = null, compNode = null;
 let driveDryGain = null, preDriveGain = null, driveShaper = null, driveWetGain = null;
 let robotDry = null, robotWet = null, robotMod = null, fxBus = null, wetRevGain = null, dryGain = null, outSum = null, outGain = null, convolver = null;
-let delayNode = null, delayFb = null, delayWet = null, pullGuardGain = null;
+let delayNode = null, delayFb = null, delayWet = null, pullGuardGain = null, dspOutGain = null, bypassGain = null;
 let outStreamDest = null, outAudioEl = null;
 let irCacheDecay = null, irTimer = null, curRatio = 1.0;
 let rnState = null, rnInstance = null, rnLoadPromise = null, inR = 0, inW = 0, outR = 0, outW = 0, ringPrimed = false;
@@ -322,11 +336,9 @@ function initGraph() {
       else { out.fill(0); return; }
     }
     const oA2 = (outW - outR + outRing.length) % outRing.length;
-    if (oA2 >= out.length) {
-      for (let i = 0; i < out.length; i++) { out[i] = outRing[outR]; outR = (outR + 1) % outRing.length; }
-    } else {
-      out.fill(0);
-    }
+    const take = Math.min(oA2, out.length);
+    for (let i = 0; i < take; i++) { out[i] = outRing[outR]; outR = (outR + 1) % outRing.length; }
+    if (take < out.length) out.fill(0, take);
   };
 
   pitchNode = createPitchProcessor(audioCtx, () => curRatio);
@@ -360,7 +372,9 @@ function initGraph() {
   delayWet = audioCtx.createGain(); delayWet.gain.value = 0;
 
   outSum = audioCtx.createGain(); outSum.gain.value = 1;
-  outGain = audioCtx.createGain(); outGain.gain.value = state.voiceOn ? 1 : 0;
+  outGain = audioCtx.createGain(); outGain.gain.value = state.outPlayOn ? 1 : 0;
+  dspOutGain = audioCtx.createGain(); dspOutGain.gain.value = state.dspOn ? 1 : 0;
+  bypassGain = audioCtx.createGain(); bypassGain.gain.value = state.dspOn ? 0 : 1;
 
   micGainIn.connect(denoiseNode);
   denoiseNode.connect(pitchNode);
@@ -371,10 +385,14 @@ function initGraph() {
   compNode.connect(robotDry); robotDry.connect(fxBus);
   compNode.connect(robotNodeGain); robotNodeGain.connect(robotWet); robotWet.connect(fxBus);
 
-  fxBus.connect(dryGain); dryGain.connect(outSum);
-  fxBus.connect(convolver); convolver.connect(wetRevGain); wetRevGain.connect(outSum);
+  fxBus.connect(dryGain); dryGain.connect(dspOutGain);
+  fxBus.connect(convolver); convolver.connect(wetRevGain); wetRevGain.connect(dspOutGain);
   fxBus.connect(delayNode); delayNode.connect(delayFb); delayFb.connect(delayNode);
-  delayNode.connect(delayWet); delayWet.connect(outSum);
+  delayNode.connect(delayWet); delayWet.connect(dspOutGain);
+  dspOutGain.connect(outSum);
+
+  // Clean bypass when 变声算法 is off (AI 降噪 still applies upstream in denoiseNode).
+  denoiseNode.connect(bypassGain); bypassGain.connect(outSum);
 
   // Processed voice routes to the selected output device (default: system output) via <audio>.setSinkId.
   outSum.connect(outGain);
@@ -393,8 +411,14 @@ function initGraph() {
 function applyOutputGains(force) {
   if (!audioCtx || !outGain) return;
   const t = audioCtx.currentTime;
-  const m = state.voiceOn ? 1 : 0;
-  if (force) outGain.gain.value = m; else outGain.gain.setTargetAtTime(m, t, 0.02);
+  const outM = state.outPlayOn ? 1 : 0, dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1;
+  if (force) {
+    outGain.gain.value = outM; dspOutGain.gain.value = dspM; bypassGain.gain.value = bypM;
+  } else {
+    outGain.gain.setTargetAtTime(outM, t, 0.02);
+    dspOutGain.gain.setTargetAtTime(dspM, t, 0.02);
+    bypassGain.gain.setTargetAtTime(bypM, t, 0.02);
+  }
 }
 
 function applyParamsToAudio(force) {
@@ -451,12 +475,14 @@ async function applySinkIds() {
 }
 
 async function ensureOutputsPlaying() {
+  if (!outAudioEl) return;
   await applySinkIds();
-  if (outAudioEl) { try { await outAudioEl.play(); } catch (e) {} }
+  if (state.outPlayOn) { try { await outAudioEl.play(); } catch (e) {} }
+  else outAudioEl.pause();
 }
 
 // ---------------- Microphone capture & lifecycle ----------------
-function needMic() { return true; }
+function needMic() { return state.inRecOn; }
 
 async function ensureMicStream() {
   initGraph();
@@ -491,57 +517,78 @@ function stopMicStream() {
   if (micStream) micStream.getTracks().forEach(t => t.stop());
   if (micSource) try { micSource.disconnect(); } catch (e) {}
   micStream = null; micSource = null;
-  resetVuBars();
+  micErrMsg = '';
+  inVuDisp = 0;
+  drawMeter(inVuSegs, 0);
   $('inVuDb').textContent = '-- dB';
-  $('outVuDb').textContent = '-- dB';
 }
 
-let engineBusy = false;
+let engineBusy = false, engineDirty = false, micErrMsg = '';
 async function syncEngineRunning() {
   syncTopButtons();
   applyOutputGains();
-  if (engineBusy) return;
+  if (engineBusy) { engineDirty = true; return; }
   engineBusy = true;
   try {
-    if (needMic()) {
-      const ok = await ensureMicStream();
-      if (ok) {
-        await ensureOutputsPlaying();
-        applyOutputGains(true);
-        if (!vuRaf) vuLoop();
+    do {
+      engineDirty = false;
+      initGraph();
+      if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
+      if (needMic()) {
+        micErrMsg = '';
+        await ensureMicStream();
+      } else {
+        stopMicStream();
       }
-    } else {
-      stopMicStream();
-    }
+      applyOutputGains();
+      await ensureOutputsPlaying();
+      if (!vuRaf) vuLoop();
+    } while (engineDirty);
   } catch (e) {
-    const msg = '无法访问麦克风：请检查系统麦克风隐私设置或换用其它输入设备';
-    $('inVuStatus').textContent = msg;
-    $('inVuStatus').style.color = '#ef4444';
-    toast('麦克风启动失败', msg);
+    micErrMsg = '无法访问麦克风：请检查系统麦克风隐私设置或换用其它输入设备';
+    if (needMic()) toast('麦克风启动失败', micErrMsg);
+    if (!vuRaf && rawAnalyser && playAnalyser) vuLoop();
   } finally {
     engineBusy = false;
   }
 }
 
-// ---------------- Top switches: 开启变声 / AI 降噪 ----------------
+// ---------------- Top switches: 输入录制 / 输出播放 / 变声算法 / AI 降噪 ----------------
 function syncTopButtons() {
-  $('mainSwitch').setAttribute('aria-checked', state.voiceOn ? 'true' : 'false');
+  $('inRecSwitch').setAttribute('aria-checked', state.inRecOn ? 'true' : 'false');
+  $('outPlaySwitch').setAttribute('aria-checked', state.outPlayOn ? 'true' : 'false');
+  $('dspSwitch').setAttribute('aria-checked', state.dspOn ? 'true' : 'false');
   $('denoiseSwitch').setAttribute('aria-checked', state.aiDenoise ? 'true' : 'false');
-  $('connText').textContent = state.voiceOn ? '引擎运行中' : '变声已关闭';
-  $('connDot').className = 'dot ' + (state.voiceOn ? 'dot-ok' : 'dot-muted');
-  if (window.desktopAPI) window.desktopAPI.reportVoiceState(state.voiceOn);
+  let connTxt = '变声运行中', ok = true;
+  if (!state.inRecOn && !state.outPlayOn) { connTxt = '设备通路已关'; ok = false; }
+  else if (!state.inRecOn) { connTxt = '输入录制已停'; ok = false; }
+  else if (!state.outPlayOn) { connTxt = '输出播放已停'; ok = false; }
+  else if (!state.dspOn) { connTxt = '原声直通中'; ok = true; }
+  $('connText').textContent = connTxt;
+  $('connDot').className = 'dot ' + (ok ? 'dot-ok' : 'dot-muted');
+  if (window.desktopAPI) window.desktopAPI.reportVoiceState(state.dspOn);
 }
 
-async function setVoiceOn(on) {
-  state.voiceOn = Boolean(on);
-  applyOutputGains();
-  syncTopButtons();
+async function setInRecOn(on) {
+  state.inRecOn = Boolean(on);
   saveState();
   await syncEngineRunning();
 }
 
-$('mainSwitch').addEventListener('click', () => { setVoiceOn(!state.voiceOn); });
-$('denoiseSwitch').addEventListener('click', async () => {
+async function setOutPlayOn(on) {
+  state.outPlayOn = Boolean(on);
+  saveState();
+  await syncEngineRunning();
+}
+
+function setDspOn(on) {
+  state.dspOn = Boolean(on);
+  applyOutputGains();
+  syncTopButtons();
+  saveState();
+}
+
+async function toggleDenoise() {
   const next = !state.aiDenoise;
   if (next) {
     try {
@@ -561,9 +608,24 @@ $('denoiseSwitch').addEventListener('click', async () => {
     state.aiDenoise = false;
     inR = 0; inW = 0; outR = 0; outW = 0; ringPrimed = false;
     syncTopButtons();
+    saveState();
     applyParamsToAudio();
     toast('AI 降噪已关闭');
   }
+}
+
+const switchActions = {
+  inRecSwitch: () => setInRecOn(!state.inRecOn),
+  outPlaySwitch: () => setOutPlayOn(!state.outPlayOn),
+  dspSwitch: () => setDspOn(!state.dspOn),
+  denoiseSwitch: () => toggleDenoise(),
+};
+document.querySelectorAll('.sw-item[data-toggle-switch]').forEach(item => {
+  item.addEventListener('click', e => {
+    e.preventDefault();
+    const fn = switchActions[item.dataset.toggleSwitch];
+    if (fn) fn();
+  });
 });
 
 // ---------------- Presets & mixer ----------------
@@ -617,7 +679,7 @@ function selectPreset(id, fromClick) {
   if (!p) return;
   state.params = { ...BASE_PARAMS, ...p.params };
   state.selectedPresetId = id;
-  state.voiceOn = true;
+  state.dspOn = true;
   syncParamsToAllSliders();
   applyParamsToAudio(); syncTopButtons(); refreshPresetSelection(); updateSyncTag(); saveState();
   syncEngineRunning();
@@ -657,11 +719,10 @@ function initConsoleSliders() {
 function editParam(key, v) {
   state.params[key] = v;
   state.selectedPresetId = null;
-  state.voiceOn = true;
+  state.dspOn = true;
   applyParamsToAudio(); syncTopButtons();
   if (key === 'pitch') syncMainPitchSlider();
   updateParamLabels(); refreshPresetSelection(); updateSyncTag(); saveState();
-  applyOutputGains();
   if (needMic() && !micStream) syncEngineRunning();
 }
 function syncMainPitchSlider() {
@@ -718,25 +779,41 @@ function drawMeter(segs, disp) {
 function vuLoop() {
   if (!rawAnalyser || !playAnalyser) { vuRaf = null; return; }
   const buf = new Float32Array(rawAnalyser.fftSize);
-  const inDb = meterDb(rawAnalyser, buf), outDb = meterDb(playAnalyser, buf);
-  const inT = ((inDb + 60) / 60) * 24, outT = ((outDb + 60) / 60) * 24;
+  const inOff = !state.inRecOn || !micStream, outOff = !state.outPlayOn || !state.inRecOn || !micStream;
+  const inDb = inOff ? -60 : meterDb(rawAnalyser, buf), outDb = outOff ? -60 : meterDb(playAnalyser, buf);
+  const inT = inOff ? 0 : ((inDb + 60) / 60) * 24, outT = outOff ? 0 : ((outDb + 60) / 60) * 24;
   inVuDisp += (inT - inVuDisp) * (inT > inVuDisp ? 0.55 : 0.16);
   outVuDisp += (outT - outVuDisp) * (outT > outVuDisp ? 0.55 : 0.16);
-  drawMeter(inVuSegs, inVuDisp);
-  drawMeter(outVuSegs, outVuDisp);
+  drawMeter(inVuSegs, inOff ? 0 : inVuDisp);
+  drawMeter(outVuSegs, outOff ? 0 : outVuDisp);
   const now = performance.now();
   if (now - vuDbLastUpd > 150) {
     vuDbLastUpd = now;
-    $('inVuDb').textContent = (inDb <= -59 ? '--' : Math.round(inDb)) + ' dB';
-    $('outVuDb').textContent = (outDb <= -59 ? '--' : Math.round(outDb)) + ' dB';
+    const mutedCol = 'hsl(var(--muted-foreground))';
     const inSt = $('inVuStatus'), outSt = $('outVuStatus');
-    if (!micStream) { inSt.textContent = '麦克风未连接（检查系统麦克风权限）'; inSt.style.color = '#ef4444'; }
-    else if (inDb > -45) { inSt.textContent = '正在收到声音 · 输入设备工作正常'; inSt.style.color = '#22c55e'; }
-    else { inSt.textContent = '当前输入安静（可对着麦克风说几句话试试）'; inSt.style.color = 'hsl(var(--muted-foreground))'; }
+    if (!state.inRecOn) {
+      $('inVuDb').textContent = '-- dB';
+      inSt.textContent = '输入录制已关闭'; inSt.style.color = mutedCol;
+    } else if (!micStream) {
+      $('inVuDb').textContent = '-- dB';
+      inSt.textContent = micErrMsg || '麦克风未连接（检查系统麦克风权限或设备）'; inSt.style.color = '#ef4444';
+    } else {
+      $('inVuDb').textContent = (inDb <= -59 ? '--' : Math.round(inDb)) + ' dB';
+      if (inDb > -45) { inSt.textContent = '正在收到声音 · 输入录制正常'; inSt.style.color = '#16a34a'; }
+      else { inSt.textContent = '当前输入安静（可对着麦克风说几句话试试）'; inSt.style.color = mutedCol; }
+    }
 
-    if (!state.voiceOn) { outSt.textContent = '变声已关闭（输出静音）'; outSt.style.color = 'hsl(var(--muted-foreground))'; }
-    else if (outDb > -45) { outSt.textContent = '正在向输出设备播放变声'; outSt.style.color = '#22c55e'; }
-    else { outSt.textContent = '当前输出安静'; outSt.style.color = 'hsl(var(--muted-foreground))'; }
+    if (!state.outPlayOn) {
+      $('outVuDb').textContent = '-- dB';
+      outSt.textContent = '输出播放已关闭（输出静音）'; outSt.style.color = mutedCol;
+    } else if (inOff) {
+      $('outVuDb').textContent = '-- dB';
+      outSt.textContent = state.inRecOn ? '无输入信号（麦克风未连接）' : '输入录制已关闭（无声音输出）'; outSt.style.color = mutedCol;
+    } else {
+      $('outVuDb').textContent = (outDb <= -59 ? '--' : Math.round(outDb)) + ' dB';
+      if (outDb > -45) { outSt.textContent = state.dspOn ? '正在向输出设备播放变声' : '正在向输出设备播放原声'; outSt.style.color = '#16a34a'; }
+      else { outSt.textContent = '当前输出安静'; outSt.style.color = mutedCol; }
+    }
   }
   vuRaf = requestAnimationFrame(vuLoop);
 }
@@ -775,7 +852,7 @@ async function refreshDevices() {
     inSel.value = state.inDeviceId;
     outSel.value = state.outDeviceId;
 
-    $('vuDevName').textContent = '（检测设备：' + selectedMicLabel() + '）';
+    const vn = $('vuDevName'); if (vn) vn.textContent = '（检测设备：' + selectedMicLabel() + '）';
     updateVcHint();
     if (audioCtx) applySinkIds();
     saveState();
@@ -808,7 +885,7 @@ $('vcDownloadBtn').addEventListener('click', () => {
 });
 $('inMicSelect').addEventListener('change', async () => {
   state.inDeviceId = $('inMicSelect').value;
-  $('vuDevName').textContent = '（检测设备：' + selectedMicLabel() + '）';
+  const vn = $('vuDevName'); if (vn) vn.textContent = '（检测设备：' + selectedMicLabel() + '）';
   saveState();
   await syncEngineRunning();
 });
@@ -873,7 +950,7 @@ loginSwBtn.addEventListener('click', async () => {
     loginSwBtn.setAttribute('aria-checked', next ? 'true' : 'false');
   }
 });
-$('resetThemeBtn').addEventListener('click', () => { state.theme = { mode: 'dark', accent: 'blue', radius: 8 }; applyTheme(); toast('已恢复默认外观'); });
+$('resetThemeBtn').addEventListener('click', () => { state.theme = { mode: 'light', accent: 'blue', radius: 8 }; applyTheme(); toast('已恢复默认白色外观'); });
 let unConfirmTimer = null;
 if (window.desktopAPI && window.desktopAPI.canUninstall) {
   window.desktopAPI.canUninstall().then(ok => { if (ok) $('uninstallRow').classList.remove('hidden-x'); }).catch(() => {});
@@ -914,7 +991,7 @@ if (window.desktopAPI) {
   window.desktopAPI.onWindowState(s => {
     if ($('winMaxBtn')) $('winMaxBtn').title = s.isMaximized ? '还原窗口' : '最大化';
   });
-  window.desktopAPI.onTrayToggleVoice(() => { setVoiceOn(!state.voiceOn); });
+  window.desktopAPI.onTrayToggleVoice(() => { setDspOn(!state.dspOn); });
 }
 
 // ---------------- Self-check for CI (Windows packaged exe) ----------------
@@ -984,6 +1061,51 @@ async function renderGritHarmonicRatio(drivePct) {
   return a1 > 0 ? a3 / a1 : 0;
 }
 
+
+// Measure syllable-envelope fidelity of pitch shifter on non-repeating syllables: catches grain replay / stutter that pure sine tests miss.
+function measureSyllableEnvCorr(ratio) {
+  const sr = 48000;
+  const total = sr * 6;
+  const sig = new Float32Array(total);
+  let seed = 20261228 >>> 0;
+  const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+  let p = Math.floor(sr * 0.15);
+  while (p < total - sr * 0.4) {
+    const dur = Math.floor((0.09 + rnd() * 0.14) * sr);
+    const gap = Math.floor((0.035 + rnd() * 0.11) * sr);
+    const f1 = 180 + rnd() * 700, f2 = f1 * (1.7 + rnd() * 1.3), f3 = f1 * (2.6 + rnd() * 1.1);
+    for (let i = 0; i < dur && p + i < total; i++) {
+      const env = Math.pow(Math.sin(Math.PI * i / dur), 1.5), t = i / sr;
+      sig[p + i] = 0.28 * env * (Math.sin(2 * Math.PI * f1 * t) + 0.6 * Math.sin(2 * Math.PI * f2 * t) + 0.35 * Math.sin(2 * Math.PI * f3 * t)) / 1.95;
+    }
+    p += dur + gap;
+  }
+  const core = createPitchCore(() => ratio);
+  const out = new Float32Array(total), bI = new Float32Array(1024), bL = new Float32Array(1024), bR = new Float32Array(1024);
+  for (let off = 0; off < total; off += 1024) {
+    for (let i = 0; i < 1024; i++) bI[i] = sig[off + i] || 0;
+    bL.fill(0); bR.fill(0);
+    core.process(bI, bI, bL, bR);
+    for (let i = 0; i < 1024 && off + i < total; i++) out[off + i] = bL[i];
+  }
+  const hop = Math.floor(sr * 0.005), nE = Math.floor(total / hop);
+  const ex = new Float32Array(nE), ey = new Float32Array(nE);
+  for (let i = 0; i < nE; i++) {
+    let sx = 0, sy = 0;
+    for (let j = 0; j < hop; j++) { sx += sig[i * hop + j] * sig[i * hop + j]; sy += out[i * hop + j] * out[i * hop + j]; }
+    ex[i] = Math.sqrt(sx / hop); ey[i] = Math.sqrt(sy / hop);
+  }
+  let best = -1;
+  for (let lms = 20; lms <= 220; lms += 2) {
+    const l = Math.round(lms / 5);
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 50; i < nE - 50 - l; i++) { sxy += ex[i] * ey[i + l]; sxx += ex[i] * ex[i]; syy += ey[i + l] * ey[i + l]; }
+    const c = sxy / (Math.sqrt(sxx * syy) + 1e-12);
+    if (c > best) best = c;
+  }
+  return best;
+}
+
 window.__appSmokeTest = async function () {
   const out = { presetCount: PRESETS.length, proFieldCount: PRO_FIELDS.length };
   try {
@@ -991,6 +1113,9 @@ window.__appSmokeTest = async function () {
     out.inDefaultText = $('inMicSelect').options[0].textContent;
     out.outDefaultText = $('outSpkSelect').options[0].textContent;
     out.noEarUi = !document.getElementById('earSwitch') && !$('earVolSlider');
+    out.hasSplitSwitches = !document.getElementById('mainSwitch') && Boolean($('inRecSwitch') && $('outPlaySwitch') && $('dspSwitch'));
+    out.splitLabels = ['inRecSwitch', 'outPlaySwitch', 'dspSwitch'].map(id => $(id).getAttribute('aria-label')).join('/');
+    out.lightThemeDefault = !document.documentElement.classList.contains('dark') && getComputedStyle(document.documentElement).backgroundColor === 'rgb(255, 255, 255)';
     out.inSegCount = document.querySelectorAll('#inVuBars .vu-seg').length;
     out.outSegCount = document.querySelectorAll('#outVuBars .vu-seg').length;
     out.hasDesktopBridge = Boolean(window.desktopAPI);
@@ -1000,6 +1125,8 @@ window.__appSmokeTest = async function () {
     }
     out.fPlus12 = await renderPitchFreq(Math.pow(2, 12 / 12));
     out.fMinus12 = await renderPitchFreq(Math.pow(2, -12 / 12));
+    out.envCorrMinus35 = measureSyllableEnvCorr(Math.pow(2, -3.5 / 12));
+    out.envCorrPlus5 = measureSyllableEnvCorr(Math.pow(2, 5 / 12));
     out.ratioClean = await renderGritHarmonicRatio(0);
     out.ratioDrive = await renderGritHarmonicRatio(60);
     const rn = await Rnnoise.load();
@@ -1007,10 +1134,10 @@ window.__appSmokeTest = async function () {
     const frame = new Float32Array(480).fill(1200);
     st.processFrame(frame);
     out.denoiseOk = true;
-    const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02;
+    const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02 && out.envCorrMinus35 > 0.94 && out.envCorrPlus5 > 0.94;
     const driveOk = out.ratioDrive > Math.max(0.05, out.ratioClean * 20);
     out.errors = window.__jsErrors.slice();
-    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.noEarUi && out.inSegCount === 24 && out.outSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.errors.length === 0;
+    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.noEarUi && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.errors.length === 0;
   } catch (e) {
     out.ok = false;
     out.error = String(e && e.stack || e);

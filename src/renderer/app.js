@@ -26,12 +26,18 @@ function toast(msg, desc) {
 // ---------------- State & persistence ----------------
 const LS_KEY = 'voice_pitch_studio_v2';
 const BASE_PARAMS = { pitch: 0, formant: 0, bass: 0, growl: 0, bright: 0, drive: 0, reverb: 0, decay: 1.8, compress: 0, delay: 0, robot: 0 };
+const CUSTOM_PRESET_IMG = 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v4"/><path d="M6 6v12"/><path d="M10 3v18"/><path d="M14 7v10"/><path d="M18 5v14"/><path d="M22 10v4"/></svg>');
+const DEFAULT_HOTKEY = 'CommandOrControl+Shift+V';
+const TRASH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MINUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><path d="M5 12h14"/></svg>';
+const HOTKEY_HINT_DEFAULT = '点击「修改按键」后按下新组合键；字母/数字需搭配 Ctrl / Alt / Shift，也可直接用 F1～F12。';
 
 const state = {
   theme: { mode: 'light', accent: 'blue', radius: 8 },
   mode: 'preset',
   params: { ...BASE_PARAMS },
   selectedPresetId: 'p_origin',
+  fxStyleId: 'default',
   inRecOn: true,
   outPlayOn: true,
   dspOn: true,
@@ -41,6 +47,17 @@ const state = {
   inDeviceId: '',
   outDeviceId: '',
   userPickedOut: false,
+  outVol: 100,
+  earOn: false,
+  earOnlyDsp: true,
+  earDeviceId: '',
+  earVol: 70,
+  customPresets: [],
+  hiddenBuiltinIds: [],
+  presetTrash: [],
+  presetManageMode: false,
+  hotkeyEnabled: true,
+  hotkeyAccel: DEFAULT_HOTKEY,
 };
 
 const hadSavedState = (() => {
@@ -51,7 +68,18 @@ const hadSavedState = (() => {
       // One-time migration from legacy dark default to white default.
       if (!s.themeLightMigrated) state.theme.mode = 'light';
       if (s.params) Object.assign(state.params, s.params);
-      if (s.selectedPresetId && PRESETS.some(p => p.id === s.selectedPresetId)) state.selectedPresetId = s.selectedPresetId;
+      if (Array.isArray(s.customPresets)) {
+        state.customPresets = s.customPresets.filter(p => p && typeof p.id === 'string' && p.params && typeof p.params === 'object').map(p => {
+          const name = String(p.cn || p.name || '自定义预设').slice(0, 20);
+          return { id: p.id, cn: name, name, sub: typeof p.sub === 'string' ? p.sub : '', params: { ...BASE_PARAMS, ...p.params }, fxStyleId: typeof p.fxStyleId === 'string' ? p.fxStyleId : 'default', bg: typeof p.bg === 'string' ? p.bg : 'rgba(99,102,241,.12)', img: typeof p.img === 'string' && p.img.startsWith('data:image/') ? p.img : CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(p.hasCustomIcon), isCustom: true };
+        });
+      }
+      if (Array.isArray(s.hiddenBuiltinIds)) state.hiddenBuiltinIds = s.hiddenBuiltinIds.filter(id => typeof id === 'string');
+      if (Array.isArray(s.presetTrash)) {
+        state.presetTrash = s.presetTrash.filter(t => t && t.preset && typeof t.preset.id === 'string' && typeof t.deletedAt === 'number' && Date.now() - t.deletedAt < TRASH_TTL_MS);
+      }
+      if (s.selectedPresetId && allPresets().some(p => p.id === s.selectedPresetId)) state.selectedPresetId = s.selectedPresetId;
+      if (typeof s.fxStyleId === 'string') state.fxStyleId = s.fxStyleId; else state.fxStyleId = state.selectedPresetId || 'default';
       if (typeof s.inRecOn === 'boolean') state.inRecOn = s.inRecOn;
       if (typeof s.outPlayOn === 'boolean') state.outPlayOn = s.outPlayOn;
       if (typeof s.dspOn === 'boolean') state.dspOn = s.dspOn;
@@ -61,6 +89,13 @@ const hadSavedState = (() => {
       if (typeof s.inDeviceId === 'string') state.inDeviceId = s.inDeviceId;
       if (typeof s.outDeviceId === 'string') state.outDeviceId = s.outDeviceId;
       if (typeof s.userPickedOut === 'boolean') state.userPickedOut = s.userPickedOut;
+      if (typeof s.outVol === 'number' && Number.isFinite(s.outVol)) state.outVol = Math.min(150, Math.max(0, Math.round(s.outVol)));
+      if (typeof s.earOn === 'boolean') state.earOn = s.earOn;
+      if (typeof s.earOnlyDsp === 'boolean') state.earOnlyDsp = s.earOnlyDsp;
+      if (typeof s.earDeviceId === 'string') state.earDeviceId = s.earDeviceId;
+      if (typeof s.earVol === 'number' && Number.isFinite(s.earVol)) state.earVol = Math.min(150, Math.max(0, Math.round(s.earVol)));
+      if (typeof s.hotkeyEnabled === 'boolean') state.hotkeyEnabled = s.hotkeyEnabled;
+      if (typeof s.hotkeyAccel === 'string' && s.hotkeyAccel) state.hotkeyAccel = s.hotkeyAccel;
       return true;
     }
   } catch (e) {}
@@ -71,11 +106,13 @@ state.mode = 'preset';
 
 function saveState() {
   try {
+    pruneExpiredTrash();
     localStorage.setItem(LS_KEY, JSON.stringify({
       theme: state.theme,
       themeLightMigrated: true,
       params: state.params,
       selectedPresetId: state.selectedPresetId,
+      fxStyleId: state.fxStyleId,
       inRecOn: state.inRecOn,
       outPlayOn: state.outPlayOn,
       dspOn: state.dspOn,
@@ -84,10 +121,32 @@ function saveState() {
       inDeviceId: state.inDeviceId,
       outDeviceId: state.outDeviceId,
       userPickedOut: state.userPickedOut,
+      outVol: state.outVol,
+      earOn: state.earOn,
+      earOnlyDsp: state.earOnlyDsp,
+      earDeviceId: state.earDeviceId,
+      earVol: state.earVol,
+      customPresets: state.customPresets.map(p => ({ id: p.id, cn: p.cn, sub: p.sub, params: p.params, fxStyleId: p.fxStyleId, bg: p.bg, img: p.img, hasCustomIcon: p.hasCustomIcon })),
+      hiddenBuiltinIds: state.hiddenBuiltinIds.slice(),
+      presetTrash: state.presetTrash,
+      hotkeyEnabled: state.hotkeyEnabled,
+      hotkeyAccel: state.hotkeyAccel,
     }));
   } catch (e) {}
 }
 window.__state = state;
+window.__vpsAudioSnapshot = () => ({
+  audioState: audioCtx && audioCtx.state,
+  outGainVal: outGain ? outGain.gain.value : null,
+  earGainVal: earGain ? earGain.gain.value : null,
+  dspGainVal: dspOutGain ? dspOutGain.gain.value : null,
+  bypassGainVal: bypassGain ? bypassGain.gain.value : null,
+  outPaused: outAudioEl ? outAudioEl.paused : null,
+  earPaused: earAudioEl ? earAudioEl.paused : null,
+  micActive: Boolean(micStream),
+  outSink: outAudioEl && outAudioEl.sinkId !== undefined ? outAudioEl.sinkId : '',
+  earSink: earAudioEl && earAudioEl.sinkId !== undefined ? earAudioEl.sinkId : '',
+});
 
 // ---------------- Sliders & numeric inputs ----------------
 function makeSlider(el, opts) {
@@ -151,16 +210,38 @@ function makeGritCurve() {
   return curve;
 }
 
-function makeImpulse(ctx, seconds) {
+// Hall/dark reverb impulse matching the tuned preview pages: soft attack, scaled energy so wet reverb never overpowers dry voice.
+const FX_STYLE_DEFAULT = {
+  irAmp: 0.5, irAttack: 0.045, irPow: 2.6, revWetScale: 1.35, revPreDelay: 0.025, revLP: 3200,
+  delayTime: 0.25, delayWetScale: 0.85, delayFbBase: 0.26, delayFbScale: 0.4, delayFbMax: 0.5, delayHP: 140, delayLP: 1500,
+};
+const FX_STYLE_PRESETS = {
+  v_buddha: {
+    irAmp: 0.55, irAttack: 0.06, irPow: 2.4, revWetScale: 1.6, revPreDelay: 0.038, revLP: 3800,
+    delayTime: 0.32, delayWetScale: 0.95, delayFbBase: 0.32, delayFbScale: 0.5, delayFbMax: 0.62, delayHP: 130, delayLP: 1750,
+  },
+  v_belial: {
+    irAmp: 0.5, irAttack: 0.035, irPow: 2.9, revWetScale: 1.35, revPreDelay: 0.025, revLP: 3000,
+    delayTime: 0.25, delayWetScale: 0.85, delayFbBase: 0.28, delayFbScale: 0.45, delayFbMax: 0.56, delayHP: 150, delayLP: 1350,
+  },
+};
+function getFxStyleMeta(styleId) {
+  return FX_STYLE_PRESETS[styleId] || FX_STYLE_DEFAULT;
+}
+
+function makeImpulse(ctx, seconds, meta) {
+  const m = meta || FX_STYLE_DEFAULT;
   const sr = ctx.sampleRate, len = Math.max(1, Math.floor(sr * seconds));
   const buf = ctx.createBuffer(2, len, sr);
   for (let ch = 0; ch < 2; ch++) {
     const d = buf.getChannelData(ch);
-    let seed = ch === 0 ? 1234567 : 7654321;
+    let seed = ch === 0 ? 771933 : 192837;
     for (let i = 0; i < len; i++) {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       const white = (seed / 4294967296) * 2 - 1;
-      d[i] = white * Math.pow(1 - i / len, 2.6);
+      const t = i / sr;
+      const env = Math.min(1, t / m.irAttack) * Math.pow(1 - i / len, m.irPow);
+      d[i] = white * env * m.irAmp;
     }
   }
   return buf;
@@ -280,10 +361,10 @@ function createPitchProcessor(ctx, getRatio) {
 let audioCtx = null, rawAnalyser = null, micGainIn = null, micStream = null, micSource = null, denoiseNode = null;
 let pitchNode = null, formant1 = null, formant2 = null, bassNode = null, growlNode = null, brightNode = null, compNode = null;
 let driveDryGain = null, preDriveGain = null, driveShaper = null, driveWetGain = null;
-let robotDry = null, robotWet = null, robotMod = null, fxBus = null, wetRevGain = null, dryGain = null, outSum = null, outGain = null, convolver = null;
+let robotDry = null, robotWet = null, robotMod = null, fxBus = null, wetRevGain = null, dryGain = null, outSum = null, outGain = null, convolver = null, revPreDelay = null, revLP = null, delayHP = null, delayLP = null, raspNode = null;
 let delayNode = null, delayFb = null, delayWet = null, pullGuardGain = null, dspOutGain = null, bypassGain = null;
-let outStreamDest = null, outAudioEl = null;
-let irCacheDecay = null, irTimer = null, curRatio = 1.0;
+let outStreamDest = null, outAudioEl = null, earStreamDest = null, earAudioEl = null, earGain = null;
+let irCacheDecay = null, irCacheKey = '', irTimer = null, curRatio = 1.0;
 let rnState = null, rnInstance = null, rnLoadPromise = null, inR = 0, inW = 0, outR = 0, outW = 0, ringPrimed = false;
 
 window.__curRatio = 1.0;
@@ -343,11 +424,12 @@ function initGraph() {
 
   pitchNode = createPitchProcessor(audioCtx, () => curRatio);
 
-  formant1 = audioCtx.createBiquadFilter(); formant1.type = 'peaking'; formant1.frequency.value = 420; formant1.Q.value = 1.5; formant1.gain.value = 0;
-  formant2 = audioCtx.createBiquadFilter(); formant2.type = 'peaking'; formant2.frequency.value = 1650; formant2.Q.value = 1.5; formant2.gain.value = 0;
-  bassNode = audioCtx.createBiquadFilter(); bassNode.type = 'lowshelf'; bassNode.frequency.value = 170; bassNode.gain.value = 0;
+  formant1 = audioCtx.createBiquadFilter(); formant1.type = 'peaking'; formant1.frequency.value = 330; formant1.Q.value = 1.5; formant1.gain.value = 0;
+  formant2 = audioCtx.createBiquadFilter(); formant2.type = 'peaking'; formant2.frequency.value = 1200; formant2.Q.value = 1.4; formant2.gain.value = 0;
+  bassNode = audioCtx.createBiquadFilter(); bassNode.type = 'lowshelf'; bassNode.frequency.value = 125; bassNode.gain.value = 0;
   growlNode = audioCtx.createBiquadFilter(); growlNode.type = 'peaking'; growlNode.frequency.value = 310; growlNode.Q.value = 2.2; growlNode.gain.value = 0;
-  brightNode = audioCtx.createBiquadFilter(); brightNode.type = 'highshelf'; brightNode.frequency.value = 3200; brightNode.gain.value = 0;
+  raspNode = audioCtx.createBiquadFilter(); raspNode.type = 'peaking'; raspNode.frequency.value = 2150; raspNode.Q.value = 1.5; raspNode.gain.value = 0;
+  brightNode = audioCtx.createBiquadFilter(); brightNode.type = 'highshelf'; brightNode.frequency.value = 3400; brightNode.gain.value = 0;
 
   driveDryGain = audioCtx.createGain(); driveDryGain.gain.value = 1;
   preDriveGain = audioCtx.createGain(); preDriveGain.gain.value = 1;
@@ -363,22 +445,28 @@ function initGraph() {
   robotWet = audioCtx.createGain(); robotWet.gain.value = 0;
   fxBus = audioCtx.createGain(); fxBus.gain.value = 1;
 
-  convolver = audioCtx.createConvolver(); irCacheDecay = state.params.decay; convolver.buffer = makeImpulse(audioCtx, irCacheDecay);
+  const initMeta = getFxStyleMeta(state.fxStyleId);
+  convolver = audioCtx.createConvolver(); irCacheDecay = state.params.decay; irCacheKey = ''; convolver.buffer = makeImpulse(audioCtx, irCacheDecay, initMeta);
+  revPreDelay = audioCtx.createDelay(0.5); revPreDelay.delayTime.value = initMeta.revPreDelay;
+  revLP = audioCtx.createBiquadFilter(); revLP.type = 'lowpass'; revLP.frequency.value = initMeta.revLP; revLP.Q.value = 0.7;
   wetRevGain = audioCtx.createGain(); wetRevGain.gain.value = 0;
   dryGain = audioCtx.createGain(); dryGain.gain.value = 1;
 
-  delayNode = audioCtx.createDelay(1.0); delayNode.delayTime.value = 0.17;
+  delayNode = audioCtx.createDelay(1.0); delayNode.delayTime.value = initMeta.delayTime;
+  delayHP = audioCtx.createBiquadFilter(); delayHP.type = 'highpass'; delayHP.frequency.value = initMeta.delayHP;
+  delayLP = audioCtx.createBiquadFilter(); delayLP.type = 'lowpass'; delayLP.frequency.value = initMeta.delayLP;
   delayFb = audioCtx.createGain(); delayFb.gain.value = 0.28;
   delayWet = audioCtx.createGain(); delayWet.gain.value = 0;
 
   outSum = audioCtx.createGain(); outSum.gain.value = 1;
-  outGain = audioCtx.createGain(); outGain.gain.value = state.outPlayOn ? 1 : 0;
+  outGain = audioCtx.createGain(); outGain.gain.value = computeOutGain();
+  earGain = audioCtx.createGain(); earGain.gain.value = computeEarGain();
   dspOutGain = audioCtx.createGain(); dspOutGain.gain.value = state.dspOn ? 1 : 0;
   bypassGain = audioCtx.createGain(); bypassGain.gain.value = state.dspOn ? 0 : 1;
 
   micGainIn.connect(denoiseNode);
   denoiseNode.connect(pitchNode);
-  pitchNode.connect(formant1); formant1.connect(formant2); formant2.connect(bassNode); bassNode.connect(growlNode); growlNode.connect(brightNode);
+  pitchNode.connect(formant1); formant1.connect(formant2); formant2.connect(bassNode); bassNode.connect(growlNode); growlNode.connect(raspNode); raspNode.connect(brightNode);
   brightNode.connect(driveDryGain); driveDryGain.connect(compNode);
   brightNode.connect(preDriveGain); preDriveGain.connect(driveShaper); driveShaper.connect(driveWetGain); driveWetGain.connect(compNode);
 
@@ -386,9 +474,10 @@ function initGraph() {
   compNode.connect(robotNodeGain); robotNodeGain.connect(robotWet); robotWet.connect(fxBus);
 
   fxBus.connect(dryGain); dryGain.connect(dspOutGain);
-  fxBus.connect(convolver); convolver.connect(wetRevGain); wetRevGain.connect(dspOutGain);
-  fxBus.connect(delayNode); delayNode.connect(delayFb); delayFb.connect(delayNode);
-  delayNode.connect(delayWet); delayWet.connect(dspOutGain);
+  fxBus.connect(revPreDelay); revPreDelay.connect(convolver); convolver.connect(revLP); revLP.connect(wetRevGain); wetRevGain.connect(dspOutGain);
+  fxBus.connect(delayNode); delayNode.connect(delayHP); delayHP.connect(delayLP);
+  delayLP.connect(delayFb); delayFb.connect(delayNode);
+  delayLP.connect(delayWet); delayWet.connect(dspOutGain); delayWet.connect(revPreDelay);
   dspOutGain.connect(outSum);
 
   // Clean bypass when 变声算法 is off (AI 降噪 still applies upstream in denoiseNode).
@@ -401,6 +490,13 @@ function initGraph() {
   outGain.connect(outStreamDest); outGain.connect(playAnalyser);
   outAudioEl = new Audio(); outAudioEl.autoplay = true; outAudioEl.srcObject = outStreamDest.stream;
 
+  // Ear monitor taps outSum before outGain: when 仅变声时输出 is on, earGain gates to 0 while dspOn is off
+  // (so bypass never reaches ear); when off, earGain passes outSum in both processed and bypass modes.
+  earAnalyser = audioCtx.createAnalyser(); earAnalyser.fftSize = 1024;
+  outSum.connect(earGain); earGain.connect(earAnalyser);
+  earStreamDest = audioCtx.createMediaStreamDestination(); earGain.connect(earStreamDest);
+  earAudioEl = new Audio(); earAudioEl.autoplay = true; earAudioEl.srcObject = earStreamDest.stream;
+
   // Zero-gain pull into AudioContext.destination guarantees ScriptProcessor nodes always render even if an <audio> pauses.
   pullGuardGain = audioCtx.createGain(); pullGuardGain.gain.value = 0;
   outSum.connect(pullGuardGain); pullGuardGain.connect(audioCtx.destination);
@@ -408,14 +504,26 @@ function initGraph() {
   applyParamsToAudio(true);
 }
 
+/** 主输出实际增益：受输出播放开关与输出音量共同控制 */
+function computeOutGain() {
+  return state.outPlayOn ? state.outVol / 100 : 0;
+}
+/** 耳返实际增益：受耳返开关、耳返音量控制；开启「仅变声时输出」时，变声算法关闭期间耳返恒为 0 */
+function computeEarGain() {
+  if (!state.earOn) return 0;
+  if (state.earOnlyDsp && !state.dspOn) return 0;
+  return state.earVol / 100;
+}
 function applyOutputGains(force) {
+  syncEarAndVolumeUi();
   if (!audioCtx || !outGain) return;
   const t = audioCtx.currentTime;
-  const outM = state.outPlayOn ? 1 : 0, dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1;
+  const outM = computeOutGain(), earM = computeEarGain(), dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1;
   if (force) {
-    outGain.gain.value = outM; dspOutGain.gain.value = dspM; bypassGain.gain.value = bypM;
+    outGain.gain.value = outM; earGain.gain.value = earM; dspOutGain.gain.value = dspM; bypassGain.gain.value = bypM;
   } else {
     outGain.gain.setTargetAtTime(outM, t, 0.02);
+    earGain.gain.setTargetAtTime(earM, t, 0.02);
     dspOutGain.gain.setTargetAtTime(dspM, t, 0.02);
     bypassGain.gain.setTargetAtTime(bypM, t, 0.02);
   }
@@ -429,11 +537,13 @@ function applyParamsToAudio(force) {
   const t = audioCtx.currentTime;
   const T = (param, v) => { if (force) param.value = v; else param.setTargetAtTime(v, t, 0.025); };
 
+  const m = getFxStyleMeta(state.fxStyleId);
   const F = p.formant;
-  T(formant1.frequency, 380 * Math.pow(2, F / 12)); T(formant1.gain, F === 0 ? 0 : 3.2);
-  T(formant2.frequency, 1550 * Math.pow(2, F / 12)); T(formant2.gain, F === 0 ? 0 : 2.6);
+  T(formant1.frequency, 330 * Math.pow(2, F / 12)); T(formant1.gain, F === 0 ? 0 : Math.min(6, Math.abs(F) * 1.2));
+  T(formant2.frequency, 1200 * Math.pow(2, F / 12)); T(formant2.gain, F === 0 ? 0 : Math.min(5, Math.abs(F) * 1.0));
   T(bassNode.gain, p.bass);
   T(growlNode.gain, p.growl || 0);
+  T(raspNode.gain, p.bright * 0.7);
   T(brightNode.gain, p.bright);
 
   const dn = (p.drive || 0) / 100;
@@ -445,15 +555,22 @@ function applyParamsToAudio(force) {
   const rMix = p.robot / 100;
   T(robotDry.gain, 1 - rMix * 0.5); T(robotWet.gain, rMix);
   const rv = p.reverb / 100;
-  T(wetRevGain.gain, rv * 1.45); T(dryGain.gain, 1 - rv * 0.35);
-  T(delayWet.gain, p.delay / 100 * 0.9);
+  T(wetRevGain.gain, rv * m.revWetScale); T(dryGain.gain, 1 - rv * 0.35);
+  T(revPreDelay.delayTime, m.revPreDelay); T(revLP.frequency, m.revLP);
+
+  const dl = (p.delay || 0) / 100;
+  T(delayWet.gain, dl * m.delayWetScale);
+  T(delayFb.gain, dl === 0 ? 0 : Math.min(m.delayFbMax, m.delayFbBase + dl * m.delayFbScale));
+  T(delayNode.delayTime, m.delayTime); T(delayHP.frequency, m.delayHP); T(delayLP.frequency, m.delayLP);
 
   applyOutputGains(force);
 
-  if (Math.abs(irCacheDecay - p.decay) > 0.05) {
+  const irKey = `${p.decay}|${state.fxStyleId}|${m.irPow}`;
+  if (irCacheKey !== irKey) {
+    irCacheKey = irKey;
     if (irTimer) clearTimeout(irTimer);
     irTimer = setTimeout(() => {
-      if (convolver && audioCtx) { convolver.buffer = makeImpulse(audioCtx, state.params.decay); irCacheDecay = state.params.decay; }
+      if (convolver && audioCtx) { convolver.buffer = makeImpulse(audioCtx, state.params.decay, getFxStyleMeta(state.fxStyleId)); irCacheDecay = state.params.decay; }
     }, 150);
   }
 }
@@ -471,14 +588,23 @@ async function setMediaSink(el, deviceId) {
 }
 
 async function applySinkIds() {
-  await setMediaSink(outAudioEl, state.outDeviceId || '');
+  await Promise.all([
+    setMediaSink(outAudioEl, state.outDeviceId || ''),
+    setMediaSink(earAudioEl, state.earDeviceId || ''),
+  ]);
 }
 
 async function ensureOutputsPlaying() {
-  if (!outAudioEl) return;
+  initGraph();
   await applySinkIds();
-  if (state.outPlayOn) { try { await outAudioEl.play(); } catch (e) {} }
-  else outAudioEl.pause();
+  if (outAudioEl) {
+    if (state.outPlayOn) { try { await outAudioEl.play(); } catch (e) {} }
+    else outAudioEl.pause();
+  }
+  if (earAudioEl) {
+    if (state.earOn) { try { await earAudioEl.play(); } catch (e) {} }
+    else earAudioEl.pause();
+  }
 }
 
 // ---------------- Microphone capture & lifecycle ----------------
@@ -553,6 +679,141 @@ async function syncEngineRunning() {
   }
 }
 
+// ---------------- Output volume & ear monitor ----------------
+let outVolSlider = null, earVolSlider = null;
+
+function syncEarAndVolumeUi() {
+  if ($('earSwitch')) $('earSwitch').setAttribute('aria-checked', state.earOn ? 'true' : 'false');
+  if ($('earOnlyDspSwitch')) $('earOnlyDspSwitch').setAttribute('aria-checked', state.earOnlyDsp ? 'true' : 'false');
+  if (outVolSlider) outVolSlider.set(state.outVol);
+  if (earVolSlider) earVolSlider.set(state.earVol);
+  const on = $('outVolNum'), en = $('earVolNum');
+  if (on && document.activeElement !== on) on.value = String(Math.round(state.outVol));
+  if (en && document.activeElement !== en) en.value = String(Math.round(state.earVol));
+}
+
+function setOutVol(v) {
+  state.outVol = quantizeParam(v, 0, 150, 1);
+  applyOutputGains(); saveState();
+}
+function setEarVol(v) {
+  state.earVol = quantizeParam(v, 0, 150, 1);
+  applyOutputGains(); saveState();
+}
+async function setEarOn(on) {
+  state.earOn = Boolean(on);
+  applyOutputGains(); saveState();
+  await syncEngineRunning();
+}
+function setEarOnlyDsp(on) {
+  state.earOnlyDsp = Boolean(on);
+  applyOutputGains(); saveState();
+}
+
+function initVolumeAndEarControls() {
+  outVolSlider = makeSlider($('outVolSlider'), { min: 0, max: 150, step: 1, value: state.outVol, bipolar: false, onChange: v => setOutVol(v) });
+  earVolSlider = makeSlider($('earVolSlider'), { min: 0, max: 150, step: 1, value: state.earVol, bipolar: false, onChange: v => setEarVol(v) });
+  bindNumberInput($('outVolNum'), { min: 0, max: 150, step: 1, apply: q => setOutVol(q), get: () => state.outVol, display: v => String(Math.round(v)) });
+  bindNumberInput($('earVolNum'), { min: 0, max: 150, step: 1, apply: q => setEarVol(q), get: () => state.earVol, display: v => String(Math.round(v)) });
+  $('earSwitch').addEventListener('click', e => { e.stopPropagation(); setEarOn(!state.earOn); });
+  $('earOnlyDspSwitch').addEventListener('click', e => { e.stopPropagation(); setEarOnlyDsp(!state.earOnlyDsp); });
+  $('earOnlyDspRow').addEventListener('click', e => { if (e.target.id !== 'earOnlyDspSwitch' && !e.target.closest('#earOnlyDspSwitch')) setEarOnlyDsp(!state.earOnlyDsp); });
+  syncEarAndVolumeUi();
+}
+
+// ---------------- Global hotkey for toggling 变声算法 ----------------
+let hotkeyRecording = false;
+
+function formatAccelForDisplay(accel) {
+  const isMac = (navigator.platform || '').toLowerCase().includes('mac');
+  const parts = String(accel || '').split('+').map(k => {
+    if (k === 'CommandOrControl' || k === 'Control' || k === 'Ctrl') return isMac ? '⌘' : 'Ctrl';
+    if (k === 'Shift') return isMac ? '⇧' : 'Shift';
+    if (k === 'Alt' || k === 'Option') return isMac ? '⌥' : 'Alt';
+    if (k === 'Command' || k === 'Meta') return '⌘';
+    return k;
+  });
+  return parts.join(isMac ? '' : '+');
+}
+
+function keyEventToAccelerator(e) {
+  const k = e.key;
+  if (!k || ['Control', 'Shift', 'Alt', 'Meta'].includes(k)) return null;
+  const keyMap = { ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', '+': 'Plus' };
+  let keyName = keyMap[k] || (k.length === 1 ? k.toUpperCase() : k);
+  if (/^f\d{1,2}$/i.test(keyName)) keyName = keyName.toUpperCase();
+  const mods = [];
+  if (e.ctrlKey || e.metaKey) mods.push('CommandOrControl');
+  if (e.shiftKey) mods.push('Shift');
+  if (e.altKey) mods.push('Alt');
+  // Bare letters/digits would swallow normal typing system-wide: require modifier or function key.
+  if (!mods.length && !/^F([1-9]|1[0-9]|2[0-4])$/.test(keyName)) return null;
+  return mods.concat(keyName).join('+');
+}
+
+function syncHotkeyUi() {
+  if (!$('hotkeySwitch')) return;
+  $('hotkeySwitch').setAttribute('aria-checked', state.hotkeyEnabled ? 'true' : 'false');
+  $('hotkeyLabel').textContent = state.hotkeyEnabled ? formatAccelForDisplay(state.hotkeyAccel) : '快捷键已关闭';
+  $('hotkeyLabel').classList.toggle('rec', hotkeyRecording);
+  $('hotkeyRecordBtn').textContent = hotkeyRecording ? '取消录制' : '修改按键';
+  $('hotkeyHint').textContent = hotkeyRecording ? '请按下新的组合键（按 Esc 取消）…' : HOTKEY_HINT_DEFAULT;
+  const dspItem = document.querySelector('[data-toggle-switch="dspSwitch"]');
+  if (dspItem) dspItem.title = '启动 / 关闭变声算法' + (state.hotkeyEnabled ? '（快捷键：' + formatAccelForDisplay(state.hotkeyAccel) + '）' : '');
+}
+
+async function applyHotkeySetting() {
+  if (window.desktopAPI) {
+    const r = await window.desktopAPI.setHotkey({ enabled: state.hotkeyEnabled, accelerator: state.hotkeyAccel });
+    if (r && !r.ok) {
+      state.hotkeyEnabled = Boolean(r.enabled);
+      if (r.accelerator) state.hotkeyAccel = r.accelerator;
+      toast('快捷键设置未生效', r.error || '按键可能被其它软件占用');
+    }
+  }
+  syncHotkeyUi();
+  saveState();
+}
+
+function initHotkeyControls() {
+  window.addEventListener('keydown', async e => {
+    if (!hotkeyRecording) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.key === 'Escape') { hotkeyRecording = false; syncHotkeyUi(); return; }
+    const accel = keyEventToAccelerator(e);
+    if (!accel) {
+      if (!['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) $('hotkeyHint').textContent = '该按键需要搭配 Ctrl / Alt / Shift，或直接按 F1～F12（Esc 取消）';
+      return;
+    }
+    hotkeyRecording = false;
+    state.hotkeyAccel = accel;
+    state.hotkeyEnabled = true;
+    await applyHotkeySetting();
+    toast('快捷键已更新', '开关变声快捷键：' + formatAccelForDisplay(state.hotkeyAccel));
+  }, true);
+  $('hotkeySwitch').addEventListener('click', async () => {
+    state.hotkeyEnabled = !state.hotkeyEnabled;
+    hotkeyRecording = false;
+    await applyHotkeySetting();
+  });
+  $('hotkeyRecordBtn').addEventListener('click', () => {
+    hotkeyRecording = !hotkeyRecording;
+    syncHotkeyUi();
+  });
+  $('hotkeyResetBtn').addEventListener('click', async () => {
+    hotkeyRecording = false;
+    state.hotkeyAccel = DEFAULT_HOTKEY;
+    state.hotkeyEnabled = true;
+    await applyHotkeySetting();
+    toast('已恢复默认快捷键', formatAccelForDisplay(DEFAULT_HOTKEY));
+  });
+  const cancelRec = () => { if (hotkeyRecording) { hotkeyRecording = false; syncHotkeyUi(); } };
+  $('closeSettingsBtn').addEventListener('click', cancelRec);
+  $('closeSettingsBtn2').addEventListener('click', cancelRec);
+  $('settingsDialog').addEventListener('click', e => { if (e.target === $('settingsDialog')) cancelRec(); });
+  syncHotkeyUi();
+}
+
 // ---------------- Top switches: 输入录制 / 输出播放 / 变声算法 / AI 降噪 ----------------
 function syncTopButtons() {
   $('inRecSwitch').setAttribute('aria-checked', state.inRecOn ? 'true' : 'false');
@@ -567,6 +828,8 @@ function syncTopButtons() {
   $('connText').textContent = connTxt;
   $('connDot').className = 'dot ' + (ok ? 'dot-ok' : 'dot-muted');
   if (window.desktopAPI) window.desktopAPI.reportVoiceState(state.dspOn);
+  const dspItem = document.querySelector('[data-toggle-switch="dspSwitch"]');
+  if (dspItem) dspItem.title = '启动 / 关闭变声算法' + (state.hotkeyEnabled ? '（快捷键：' + formatAccelForDisplay(state.hotkeyAccel) + '）' : '');
 }
 
 async function setInRecOn(on) {
@@ -657,28 +920,343 @@ function fmtParamNum(k, v) {
   if (k === 'formant' || k === 'bass' || k === 'growl' || k === 'bright') return String(Math.round(v * 10) / 10);
   return String(Math.round(v));
 }
+function visibleBuiltinPresets() { return PRESETS.filter(p => !state.hiddenBuiltinIds.includes(p.id)); }
+function allPresets() { return visibleBuiltinPresets().concat(state.customPresets); }
+function findPreset(id) { return allPresets().find(x => x.id === id); }
+
+function presetSummary(p) {
+  return '音调 ' + fmtSigned(p.pitch || 0) + ' · 混响 ' + Math.round(p.reverb || 0) + '% · 回音 ' + Math.round(p.delay || 0) + '%';
+}
+
+function setManageMode(on) {
+  state.presetManageMode = Boolean(on);
+  buildPresetsView();
+  refreshPresetSelection();
+}
+
 function buildPresetsView() {
+  pruneExpiredTrash();
   const g = $('voiceGrid'); g.innerHTML = '';
-  if ($('presetCountText')) $('presetCountText').textContent = '共 ' + PRESETS.length + ' 个预设';
-  PRESETS.forEach(p => {
-    const b = document.createElement('button');
-    b.type = 'button'; b.className = 'v-card' + (state.mode === 'preset' && state.selectedPresetId === p.id ? ' sel' : '');
-    b.dataset.vid = p.id;
-    b.innerHTML = `<span class="v-check">${icon('check')}</span><div class="v-icon-box" style="background:${p.bg};"><img class="v-icon" src="${p.img}" alt="${p.cn}"></div><div class="v-name">${p.cn}</div><div class="v-sub">${p.sub || ''}</div>`;
-    b.addEventListener('click', () => selectPreset(p.id, true));
-    g.appendChild(b);
+  const builtins = visibleBuiltinPresets();
+  g.classList.toggle('manage-mode', state.presetManageMode);
+  $('presetCountText').textContent = '内置 ' + builtins.length + ' 个' + (state.customPresets.length ? ' · 自定义 ' + state.customPresets.length + ' 个' : '');
+  $('presetGridHint').textContent = state.presetManageMode
+    ? '管理模式：点右上角红色「-」删除预设（可在最近删除找回），点「新增」调音创建'
+    : '点击卡片立即应用；所选参数会自动同步到「调音台」';
+  $('manageModeBtn').textContent = state.presetManageMode ? '完成' : '管理';
+  $('manageModeBtn').className = state.presetManageMode ? 'btn btn-default btn-xs' : 'btn btn-outline btn-xs';
+  $('manageAddBtn').style.display = state.presetManageMode ? '' : 'none';
+  $('recentDeletedBtn').textContent = '最近删除' + (state.presetTrash.length ? ' (' + state.presetTrash.length + ')' : '');
+
+  const makeCard = p => {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'v-card' + (state.mode === 'preset' && state.selectedPresetId === p.id ? ' sel' : '');
+    card.dataset.vid = p.id;
+    const sub = p.isCustom ? presetSummary(p.params) : (p.sub || '');
+    card.innerHTML = `<span class="v-check">${icon('check')}</span><button type="button" class="v-del-btn" data-del-preset="${p.id}" title="删除预设（30天内可恢复）">${MINUS_SVG}</button><div class="v-icon-box" style="background:${p.bg};"><img class="${p.hasCustomIcon ? 'v-icon custom-photo' : 'v-icon'}" src="${p.img}" alt="${escapeHtml(p.cn)}"></div><div class="v-name">${escapeHtml(p.cn)}</div><div class="v-sub">${escapeHtml(sub)}</div>`;
+    card.querySelector('.v-del-btn').addEventListener('click', e => {
+      e.stopPropagation();
+      deletePresetById(p.id);
+    });
+    card.addEventListener('click', () => {
+      if (state.presetManageMode) return;
+      selectPreset(p.id, true);
+    });
+    return card;
+  };
+  builtins.forEach(p => g.appendChild(makeCard(p)));
+  state.customPresets.forEach(p => g.appendChild(makeCard(p)));
+
+  if (state.presetManageMode) {
+    const addCard = document.createElement('button');
+    addCard.type = 'button';
+    addCard.id = 'addPresetCardBtn';
+    addCard.className = 'v-card v-add-card';
+    addCard.innerHTML = '<div style="font-size:28px;font-weight:300;line-height:1;margin-bottom:7px;">+</div><div class="v-name" style="color:hsl(var(--brand));">新增预设</div><div class="v-sub">调音台弹窗中调音保存</div>';
+    addCard.addEventListener('click', openTunerPresetDialog);
+    g.appendChild(addCard);
+  }
+}
+
+function uniquePresetName(raw, excludeId) {
+  const base = String(raw || '').trim().slice(0, 20) || ('我的预设 ' + (state.customPresets.length + 1));
+  let name = base, n = 2;
+  while (state.customPresets.some(p => p.cn === name && p.id !== excludeId)) { name = (base + ' ' + n).slice(0, 20); n++; }
+  return name;
+}
+
+function saveCustomPreset(rawName, iconOpt) {
+  const opt = iconOpt || {};
+  const name = uniquePresetName(rawName);
+  const p = {
+    id: 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+    cn: name, name,
+    sub: presetSummary(state.params),
+    params: { ...state.params },
+    fxStyleId: state.fxStyleId || 'default',
+    bg: opt.bg || 'rgba(99,102,241,.12)', img: opt.img || CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(opt.hasCustomIcon), isCustom: true,
+  };
+  state.customPresets.push(p);
+  state.selectedPresetId = p.id;
+  buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
+  return p;
+}
+
+// ---------------- 最近删除（30 天保留）与删除/恢复 ----------------
+function pruneExpiredTrash() {
+  if (!Array.isArray(state.presetTrash)) { state.presetTrash = []; return; }
+  const cutoff = Date.now() - TRASH_TTL_MS;
+  state.presetTrash = state.presetTrash.filter(t => t && t.preset && typeof t.deletedAt === 'number' && t.deletedAt >= cutoff);
+}
+
+function deletePresetById(id) {
+  pruneExpiredTrash();
+  const bi = PRESETS.find(x => x.id === id);
+  const ci = state.customPresets.findIndex(x => x.id === id);
+  if (ci < 0 && (!bi || state.hiddenBuiltinIds.includes(id))) return false;
+
+  let origin, src;
+  if (ci >= 0) {
+    origin = 'custom';
+    src = state.customPresets[ci];
+    state.customPresets.splice(ci, 1);
+  } else {
+    origin = 'builtin';
+    src = bi;
+    state.hiddenBuiltinIds.push(id);
+  }
+  state.presetTrash.push({
+    key: 'tr_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+    origin,
+    preset: { id: src.id, cn: src.cn, sub: src.sub || '', params: { ...BASE_PARAMS, ...src.params }, fxStyleId: src.isCustom ? (src.fxStyleId || 'default') : src.id, bg: src.bg, img: src.img, hasCustomIcon: Boolean(src.hasCustomIcon) },
+    deletedAt: Date.now(),
+  });
+  if (state.selectedPresetId === id) state.selectedPresetId = null;
+  buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
+  renderTrashIfOpen();
+  toast('已移入最近删除', src.cn + '（30 天内可恢复）');
+  return true;
+}
+
+function restoreTrashItem(key) {
+  pruneExpiredTrash();
+  const idx = state.presetTrash.findIndex(t => t.key === key);
+  if (idx < 0) { renderTrashIfOpen(); return; }
+  const item = state.presetTrash[idx];
+  const p = item.preset;
+  if (item.origin === 'builtin') {
+    state.hiddenBuiltinIds = state.hiddenBuiltinIds.filter(id => id !== p.id);
+  } else {
+    const idExists = state.customPresets.some(x => x.id === p.id);
+    state.customPresets.push({
+      id: idExists ? ('u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)) : p.id,
+      cn: uniquePresetName(p.cn), name: p.cn,
+      sub: presetSummary(p.params), params: { ...BASE_PARAMS, ...p.params },
+      fxStyleId: p.fxStyleId || 'default', bg: p.bg || 'rgba(99,102,241,.12)', img: p.img || CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(p.hasCustomIcon), isCustom: true,
+    });
+  }
+  state.presetTrash.splice(idx, 1);
+  buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
+  renderTrashIfOpen();
+  toast('已恢复预设', p.cn);
+}
+
+function isTrashOpen() {
+  const d = $('trashDialog');
+  return Boolean(d && !d.classList.contains('hidden-x'));
+}
+function renderTrashIfOpen() { if (isTrashOpen()) renderTrashDialog(); }
+
+function renderTrashDialog() {
+  pruneExpiredTrash();
+  saveState();
+  const list = $('trashList');
+  $('trashCountText').textContent = '共 ' + state.presetTrash.length + ' 项';
+  $('recentDeletedBtn').textContent = '最近删除' + (state.presetTrash.length ? ' (' + state.presetTrash.length + ')' : '');
+  if (!state.presetTrash.length) {
+    list.innerHTML = '<div class="mgr-empty">最近 30 天内没有删除的预设</div>';
+    return;
+  }
+  // 最近删除的排在最上面
+  const items = state.presetTrash.slice().reverse();
+  list.innerHTML = items.map(t => {
+    const remain = Math.max(1, Math.ceil((t.deletedAt + TRASH_TTL_MS - Date.now()) / (24 * 3600 * 1000)));
+    const kind = t.origin === 'builtin' ? '内置' : '自定义';
+    return `<div class="mgr-row"><div style="min-width:0;flex:1;"><div class="mgr-name">${escapeHtml(t.preset.cn)}<span class="trash-kind">${kind}</span></div><div class="mgr-sub">剩余 ${remain} 天可恢复 · ${escapeHtml(presetSummary(t.preset.params))}</div></div><div class="mgr-actions"><button type="button" class="mgr-btn primary" data-restore-key="${t.key}">恢复</button></div></div>`;
+  }).join('');
+}
+
+function openTrashDialog() { renderTrashDialog(); $('trashDialog').classList.remove('hidden-x'); }
+function closeTrashDialog() { $('trashDialog').classList.add('hidden-x'); }
+
+$('manageModeBtn').addEventListener('click', () => setManageMode(!state.presetManageMode));
+$('manageAddBtn').addEventListener('click', openTunerPresetDialog);
+$('recentDeletedBtn').addEventListener('click', openTrashDialog);
+$('closeTrashBtn').addEventListener('click', closeTrashDialog);
+$('doneTrashBtn').addEventListener('click', closeTrashDialog);
+$('trashDialog').addEventListener('click', e => { if (e.target === $('trashDialog')) closeTrashDialog(); });
+$('trashList').addEventListener('click', e => {
+  const btn = e.target.closest('[data-restore-key]');
+  if (btn) restoreTrashItem(btn.dataset.restoreKey);
+});
+
+// ---------------- 新增预设弹窗（内置调音台） ----------------
+let tunerSnap = null, tunerPitchSlider = null;
+let tunerCustomImg = null, tunerDefaultImg = CUSTOM_PRESET_IMG, tunerDefaultBg = 'rgba(99,102,241,.12)';
+const tunerProSliders = {};
+function isTunerOpen() {
+  const d = $('presetTunerDialog');
+  return Boolean(d && !d.classList.contains('hidden-x'));
+}
+
+function initTunerControls() {
+  $('tunerProGrid').innerHTML = PRO_FIELDS.map(f => `
+    <div class="pro-item">
+      <div class="pro-hd"><span class="pro-name">${f.name}</span><span class="pro-val-edit"><input type="number" inputmode="decimal" id="t_pv_${f.k}" class="pro-num-input" min="${f.min}" max="${f.max}" step="${f.step}" aria-label="新预设${f.name}数值"><span class="pro-unit">${f.unit}</span></span></div>
+      <div id="t_sl_${f.k}"></div>
+    </div>`).join('');
+  PRO_FIELDS.forEach(f => {
+    tunerProSliders[f.k] = makeSlider($('t_sl_' + f.k), {
+      min: f.min, max: f.max, step: f.step, bipolar: f.bipolar, value: state.params[f.k],
+      onChange: v => editParam(f.k, v),
+    });
+    bindNumberInput($('t_pv_' + f.k), {
+      min: f.min, max: f.max, step: f.step,
+      apply: q => editParam(f.k, q),
+      get: () => state.params[f.k],
+      display: v => fmtParamNum(f.k, v),
+    });
+  });
+  tunerPitchSlider = makeSlider($('tunerPitchSliderEl'), { min: -12, max: 12, step: 0.1, value: state.params.pitch, bipolar: true, onChange: v => editParam('pitch', v) });
+  bindNumberInput($('tunerPitchNum'), { min: -12, max: 12, step: 0.1, apply: q => editParam('pitch', q), get: () => state.params.pitch, display: v => (Math.round(v * 10) / 10).toFixed(1) });
+  document.querySelectorAll('[data-tnudge]').forEach(b => b.addEventListener('click', () => {
+    const d = parseFloat(b.dataset.tnudge);
+    editParam('pitch', Math.max(-12, Math.min(12, Math.round((state.params.pitch + d) * 10) / 10)));
+  }));
+  $('tunerResetBtn').addEventListener('click', () => {
+    state.params = { ...BASE_PARAMS };
+    state.selectedPresetId = null;
+    applyParamsToAudio(); syncParamsToAllSliders(); updateParamLabels(); refreshPresetSelection(); updateSyncTag(); saveState();
+  });
+
+  $('cancelTunerPresetBtn').addEventListener('click', () => closeTunerPresetDialog(true));
+  $('closePresetTunerBtn').addEventListener('click', () => closeTunerPresetDialog(true));
+  $('confirmTunerPresetBtn').addEventListener('click', confirmTunerPresetDialog);
+  $('presetTunerDialog').addEventListener('click', e => { if (e.target === $('presetTunerDialog')) closeTunerPresetDialog(true); });
+  $('tunerPresetNameInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); confirmTunerPresetDialog(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeTunerPresetDialog(true); }
+  });
+  $('uploadTunerIconBtn').addEventListener('click', () => $('tunerIconFileInput').click());
+  $('clearTunerIconBtn').addEventListener('click', () => { tunerCustomImg = null; syncTunerIconPreview(); });
+  $('tunerIconFileInput').addEventListener('change', e => { handleTunerIconFile(e.target.files && e.target.files[0]); });
+  syncTunerIconPreview();
+}
+
+function syncTunerIconPreview() {
+  $('tunerIconPreview').src = tunerCustomImg || tunerDefaultImg;
+  $('tunerIconPreview').parentElement.style.background = tunerCustomImg ? 'rgba(99,102,241,.08)' : tunerDefaultBg;
+  $('clearTunerIconBtn').style.display = tunerCustomImg ? '' : 'none';
+  $('uploadTunerIconBtn').textContent = tunerCustomImg ? '换一张' : '上传图片';
+}
+
+/** 将用户上传的图片中心裁方并压缩为 64x64 PNG，避免大图撑爆 localStorage */
+function handleTunerIconFile(file) {
+  return new Promise(resolve => {
+    if (!file) { resolve(false); return; }
+    if (!String(file.type || '').startsWith('image/')) {
+      toast('请选择图片文件', '支持 PNG / JPG / WebP 等常见格式');
+      resolve(false); return;
+    }
+    // 用 data: URL 读入（页面 CSP img-src 允许 data:），避免 blob: 被策略拦截
+    const reader = new FileReader();
+    const resetInput = () => { $('tunerIconFileInput').value = ''; };
+    reader.onerror = () => { resetInput(); toast('图片读取失败', '请换一张图片'); resolve(false); };
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const size = 64;
+          const canvas = document.createElement('canvas');
+          canvas.width = size; canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          const side = Math.min(w, h);
+          ctx.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, size, size);
+          tunerCustomImg = canvas.toDataURL('image/png');
+          syncTunerIconPreview();
+          toast('已设置预设图标', '已自动裁方压缩为 64×64');
+          resolve(true);
+        } catch (err) {
+          toast('图片处理失败', '请换一张图片重试');
+          resolve(false);
+        } finally {
+          resetInput();
+        }
+      };
+      img.onerror = () => { resetInput(); toast('图片读取失败', '文件可能已损坏，请换一张图片'); resolve(false); };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
   });
 }
+
+
+function syncTunerSliders() {
+  if (!tunerPitchSlider) return;
+  tunerPitchSlider.set(state.params.pitch);
+  PRO_FIELDS.forEach(f => { if (tunerProSliders[f.k]) tunerProSliders[f.k].set(state.params[f.k]); });
+  const pn = $('tunerPitchNum');
+  if (pn && document.activeElement !== pn) pn.value = (Math.round(state.params.pitch * 10) / 10).toFixed(1);
+  PRO_FIELDS.forEach(f => { const el = $('t_pv_' + f.k); if (el && document.activeElement !== el) el.value = fmtParamNum(f.k, state.params[f.k]); });
+}
+
+function openTunerPresetDialog() {
+  tunerSnap = { params: { ...state.params }, fxStyleId: state.fxStyleId, selectedPresetId: state.selectedPresetId };
+  const curP = findPreset(state.selectedPresetId);
+  tunerDefaultImg = (curP && curP.img) || CUSTOM_PRESET_IMG;
+  tunerDefaultBg = (curP && curP.bg) || 'rgba(99,102,241,.12)';
+  tunerCustomImg = null;
+  $('tunerIconFileInput').value = '';
+  $('tunerPresetNameInput').value = uniquePresetName('我的预设 ' + (state.customPresets.length + 1));
+  $('presetTunerDialog').classList.remove('hidden-x');
+  syncTunerIconPreview();
+  syncTunerSliders();
+  setTimeout(() => { $('tunerPresetNameInput').focus(); $('tunerPresetNameInput').select(); }, 30);
+}
+
+function closeTunerPresetDialog(restore) {
+  if (restore && tunerSnap) {
+    state.params = { ...tunerSnap.params };
+    state.fxStyleId = tunerSnap.fxStyleId;
+    state.selectedPresetId = tunerSnap.selectedPresetId;
+    applyParamsToAudio(); syncParamsToAllSliders(); updateParamLabels(); refreshPresetSelection(); updateSyncTag(); saveState();
+  }
+  tunerSnap = null;
+  $('presetTunerDialog').classList.add('hidden-x');
+}
+
+function confirmTunerPresetDialog() {
+  const p = saveCustomPreset($('tunerPresetNameInput').value, { img: tunerCustomImg || tunerDefaultImg, bg: tunerCustomImg ? 'rgba(99,102,241,.12)' : tunerDefaultBg, hasCustomIcon: Boolean(tunerCustomImg) });
+  tunerSnap = null;
+  $('presetTunerDialog').classList.add('hidden-x');
+  state.presetManageMode = false;
+  buildPresetsView(); refreshPresetSelection(); updateSyncTag();
+  toast('已保存新预设', p.cn);
+}
+
 function refreshPresetSelection() {
-  document.querySelectorAll('.v-card').forEach(el => {
+  document.querySelectorAll('#voiceGrid .v-card[data-vid]').forEach(el => {
     el.classList.toggle('sel', state.mode === 'preset' && state.selectedPresetId === el.dataset.vid);
   });
 }
 function selectPreset(id, fromClick) {
-  const p = PRESETS.find(x => x.id === id);
+  const p = findPreset(id);
   if (!p) return;
   state.params = { ...BASE_PARAMS, ...p.params };
   state.selectedPresetId = id;
+  state.fxStyleId = p.isCustom ? (p.fxStyleId || 'default') : id;
   state.dspOn = true;
   syncParamsToAllSliders();
   applyParamsToAudio(); syncTopButtons(); refreshPresetSelection(); updateSyncTag(); saveState();
@@ -737,10 +1315,11 @@ function syncParamsToAllSliders() {
 }
 function updateParamLabels() {
   PRO_FIELDS.forEach(f => { const el = $('pv_' + f.k); if (el && document.activeElement !== el) el.value = fmtParamNum(f.k, state.params[f.k]); });
+  if (isTunerOpen()) syncTunerSliders();
 }
 function updateSyncTag() {
   const el = $('syncTag');
-  const p = PRESETS.find(x => x.id === state.selectedPresetId);
+  const p = findPreset(state.selectedPresetId);
   if (p) { el.textContent = '当前同步预设：' + p.cn; el.style.color = 'hsl(var(--brand))'; }
   else { el.textContent = '当前：自定义参数（已手动调整）'; el.style.color = 'hsl(var(--muted-foreground))'; }
 }
@@ -753,10 +1332,12 @@ $('proBtn').addEventListener('click', () => {
 $('consoleResetBtn').addEventListener('click', () => { selectPreset('p_origin', false); toast('调音台参数已归零（原声）'); });
 
 // ---------------- Live input/output level meters ----------------
-let vuRaf = null, inVuDisp = 0, outVuDisp = 0;
-let playAnalyser = null, vuDbLastUpd = 0;
+let vuRaf = null, inVuDisp = 0, outVuDisp = 0, earVuDisp = 0;
+let playAnalyser = null, earAnalyser = null, vuDbLastUpd = 0;
+$('earVuBars').innerHTML = Array(24).fill('<div class="vu-seg g"></div>').join('');
 const inVuSegs = Array.from(document.querySelectorAll('#inVuBars .vu-seg'));
 const outVuSegs = Array.from(document.querySelectorAll('#outVuBars .vu-seg'));
+const earVuSegs = Array.from(document.querySelectorAll('#earVuBars .vu-seg'));
 
 function selectedMicLabel() {
   const s = $('inMicSelect');
@@ -780,12 +1361,16 @@ function vuLoop() {
   if (!rawAnalyser || !playAnalyser) { vuRaf = null; return; }
   const buf = new Float32Array(rawAnalyser.fftSize);
   const inOff = !state.inRecOn || !micStream, outOff = !state.outPlayOn || !state.inRecOn || !micStream;
+  const earOff = !state.earOn || (state.earOnlyDsp && !state.dspOn) || inOff;
   const inDb = inOff ? -60 : meterDb(rawAnalyser, buf), outDb = outOff ? -60 : meterDb(playAnalyser, buf);
-  const inT = inOff ? 0 : ((inDb + 60) / 60) * 24, outT = outOff ? 0 : ((outDb + 60) / 60) * 24;
+  const earDb = earOff || !earAnalyser ? -60 : meterDb(earAnalyser, buf);
+  const inT = inOff ? 0 : ((inDb + 60) / 60) * 24, outT = outOff ? 0 : ((outDb + 60) / 60) * 24, earT = earOff ? 0 : ((earDb + 60) / 60) * 24;
   inVuDisp += (inT - inVuDisp) * (inT > inVuDisp ? 0.55 : 0.16);
   outVuDisp += (outT - outVuDisp) * (outT > outVuDisp ? 0.55 : 0.16);
+  earVuDisp += (earT - earVuDisp) * (earT > earVuDisp ? 0.55 : 0.16);
   drawMeter(inVuSegs, inOff ? 0 : inVuDisp);
   drawMeter(outVuSegs, outOff ? 0 : outVuDisp);
+  drawMeter(earVuSegs, earOff ? 0 : earVuDisp);
   const now = performance.now();
   if (now - vuDbLastUpd > 150) {
     vuDbLastUpd = now;
@@ -814,12 +1399,29 @@ function vuLoop() {
       if (outDb > -45) { outSt.textContent = state.dspOn ? '正在向输出设备播放变声' : '正在向输出设备播放原声'; outSt.style.color = '#16a34a'; }
       else { outSt.textContent = '当前输出安静'; outSt.style.color = mutedCol; }
     }
+
+    const earSt = $('earVuStatus');
+    if (!state.earOn) {
+      $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返已关闭'; earSt.style.color = mutedCol;
+    } else if (state.earOnlyDsp && !state.dspOn) {
+      $('earVuDb').textContent = '-- dB'; earSt.textContent = '变声关闭 · 耳返静音（仅变声模式）'; earSt.style.color = mutedCol;
+    } else if (inOff) {
+      $('earVuDb').textContent = '-- dB'; earSt.textContent = '无输入信号（输入录制或麦克风未开启）'; earSt.style.color = mutedCol;
+    } else if (state.outPlayOn && state.earDeviceId === state.outDeviceId) {
+      $('earVuDb').textContent = (earDb <= -59 ? '--' : Math.round(earDb)) + ' dB';
+      earSt.textContent = '正在耳返（与主输出同设备会叠音）'; earSt.style.color = '#d97706';
+    } else {
+      $('earVuDb').textContent = (earDb <= -59 ? '--' : Math.round(earDb)) + ' dB';
+      const label = state.dspOn ? '正在向耳返设备播放变声' : '耳返正在播放原声（未限变声）';
+      earSt.textContent = earDb > -45 ? label : (state.dspOn ? '耳返当前安静' : label);
+      earSt.style.color = (earDb > -45 || !state.dspOn) ? '#16a34a' : mutedCol;
+    }
   }
   vuRaf = requestAnimationFrame(vuLoop);
 }
 function resetVuBars() {
-  inVuDisp = 0; outVuDisp = 0;
-  drawMeter(inVuSegs, 0); drawMeter(outVuSegs, 0);
+  inVuDisp = 0; outVuDisp = 0; earVuDisp = 0;
+  drawMeter(inVuSegs, 0); drawMeter(outVuSegs, 0); drawMeter(earVuSegs, 0);
 }
 
 // ---------------- Devices & virtual cable helper ----------------
@@ -835,22 +1437,24 @@ async function refreshDevices() {
     cachedInputs = devs.filter(d => d.kind === 'audioinput');
     cachedOutputs = devs.filter(d => d.kind === 'audiooutput').map(d => ({ deviceId: d.deviceId, label: d.label || '输出设备', isVc: isVirtualCableLabel(d.label || '') }));
 
-    const inSel = $('inMicSelect'), outSel = $('outSpkSelect');
+    const inSel = $('inMicSelect'), outSel = $('outSpkSelect'), earSel = $('earSpkSelect');
     inSel.innerHTML = '<option value="">跟随系统</option>';
     cachedInputs.forEach((d, i) => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || `输入设备 ${i + 1}`; inSel.appendChild(o); });
     outSel.innerHTML = '<option value="">跟随系统</option>';
+    earSel.innerHTML = '<option value="">跟随系统</option>';
     cachedOutputs.forEach((d, i) => {
-      const o = document.createElement('option');
-      o.value = d.deviceId;
-      o.textContent = (d.label || `输出设备 ${i + 1}`) + (d.isVc ? '（虚拟声卡）' : '');
-      outSel.appendChild(o);
+      const label = (d.label || `输出设备 ${i + 1}`) + (d.isVc ? '（虚拟声卡）' : '');
+      const o = document.createElement('option'); o.value = d.deviceId; o.textContent = label; outSel.appendChild(o);
+      const o2 = document.createElement('option'); o2.value = d.deviceId; o2.textContent = label; earSel.appendChild(o2);
     });
 
     // Restore saved device IDs only if still attached; otherwise default to 跟随系统 ('')
     if (!cachedInputs.some(d => d.deviceId === state.inDeviceId)) state.inDeviceId = '';
     if (!cachedOutputs.some(d => d.deviceId === state.outDeviceId)) state.outDeviceId = '';
+    if (!cachedOutputs.some(d => d.deviceId === state.earDeviceId)) state.earDeviceId = '';
     inSel.value = state.inDeviceId;
     outSel.value = state.outDeviceId;
+    earSel.value = state.earDeviceId;
 
     const vn = $('vuDevName'); if (vn) vn.textContent = '（检测设备：' + selectedMicLabel() + '）';
     updateVcHint();
@@ -896,6 +1500,11 @@ $('outSpkSelect').addEventListener('change', async () => {
   updateVcHint();
   await applySinkIds();
 });
+$('earSpkSelect').addEventListener('change', async () => {
+  state.earDeviceId = $('earSpkSelect').value;
+  saveState();
+  await applySinkIds();
+});
 
 // ---------------- Theme & settings dialog ----------------
 const ACCENTS = { zinc: { l: '240 5.9% 10%', d: '0 0% 98%' }, blue: { l: '217 91% 60%', d: '217 91% 65%' }, emerald: { l: '161 84% 35%', d: '160 84% 45%' }, orange: { l: '24 95% 53%', d: '24 95% 60%' }, rose: { l: '346 84% 61%', d: '346 84% 65%' } };
@@ -927,6 +1536,73 @@ $('modeLightBtn').addEventListener('click', () => { state.theme.mode = 'light'; 
 document.querySelectorAll('.swatch').forEach(s => s.addEventListener('click', () => { state.theme.accent = s.dataset.accent; applyTheme(); }));
 document.querySelectorAll('#radSeg button').forEach(b => b.addEventListener('click', () => { state.theme.radius = parseInt(b.dataset.val, 10); applyTheme(); }));
 $('openSettingsBtn').addEventListener('click', () => $('settingsDialog').classList.remove('hidden-x'));
+
+// ---------------- Manual in-app updater UI (never auto checks/downloads/installs) ----------------
+let lastUpdateState = null;
+function renderUpdateUi(s) {
+  if (!s || !$('updateStatusText')) return;
+  lastUpdateState = s;
+  const cur = 'v' + (s.currentVersion || '');
+  const busy = s.status === 'checking' || s.status === 'downloading';
+  $('checkUpdateBtn').disabled = busy;
+  $('checkUpdateBtn').textContent = s.status === 'checking' ? '检查中…' : '检查更新';
+
+  const actBtn = $('updateActionBtn');
+  actBtn.classList.add('hidden-x');
+  if (s.status === 'available') {
+    actBtn.textContent = '下载更新';
+    actBtn.classList.remove('hidden-x');
+  } else if (s.status === 'downloaded') {
+    actBtn.textContent = '立即重启安装';
+    actBtn.classList.remove('hidden-x');
+  }
+
+
+  const showBar = s.status === 'downloading' || s.status === 'downloaded';
+  $('updateProgressWrap').classList.toggle('hidden-x', !showBar);
+  const pct = s.status === 'downloaded' ? 100 : Math.max(0, Math.min(100, s.progress || 0));
+  $('updateProgressBar').style.width = pct + '%';
+  $('updateProgressPct').textContent = pct + '%';
+
+  let text = `当前 ${cur} · 手动检查，不会自动更新`;
+  let color = '';
+  switch (s.status) {
+    case 'checking': text = '正在连接 GitHub 检查新版本…'; break;
+    case 'available': text = `发现新版本 v${s.availableVersion || ''}（当前 ${cur}），点「下载更新」开始下载`; color = '#16a34a'; break;
+    case 'not-available': text = `当前已是最新版本（${cur}）`; color = '#16a34a'; break;
+    case 'downloading': text = `正在下载新版本 v${s.availableVersion || ''}…`; break;
+    case 'downloaded': text = `新版本 v${s.availableVersion || ''} 已就绪，点「立即重启安装」更新并重启软件`; color = '#16a34a'; break;
+    case 'error': text = s.message || '检查更新失败，请稍后重试'; color = '#dc2626'; break;
+    default: if (s.message) text = s.message;
+  }
+  $('updateStatusText').textContent = text;
+  $('updateStatusText').style.color = color;
+}
+
+async function triggerManualUpdateCheck() {
+  if (!window.desktopAPI || !window.desktopAPI.checkUpdate) {
+    renderUpdateUi({ status: 'error', currentVersion: (lastUpdateState && lastUpdateState.currentVersion) || '1.2.0', message: '当前环境无更新接口（非桌面版）' });
+    return;
+  }
+  const r = await window.desktopAPI.checkUpdate();
+  renderUpdateUi(r);
+}
+
+$('checkUpdateBtn').addEventListener('click', triggerManualUpdateCheck);
+$('updateActionBtn').addEventListener('click', async () => {
+  if (!window.desktopAPI || !lastUpdateState) return;
+  if (lastUpdateState.status === 'available') {
+    const r = await window.desktopAPI.downloadUpdate();
+    renderUpdateUi(r);
+  } else if (lastUpdateState.status === 'downloaded') {
+    renderUpdateUi({ ...lastUpdateState, message: '正在重启安装…' });
+    await window.desktopAPI.installUpdate();
+  }
+});
+if (window.desktopAPI && window.desktopAPI.getUpdateState) {
+  window.desktopAPI.onUpdateState(s => renderUpdateUi(s));
+  window.desktopAPI.getUpdateState().then(s => renderUpdateUi(s)).catch(() => {});
+}
 $('closeSettingsBtn').addEventListener('click', () => $('settingsDialog').classList.add('hidden-x'));
 $('closeSettingsBtn2').addEventListener('click', () => $('settingsDialog').classList.add('hidden-x'));
 $('settingsDialog').addEventListener('click', e => { if (e.target === $('settingsDialog')) $('settingsDialog').classList.add('hidden-x'); });
@@ -992,6 +1668,10 @@ if (window.desktopAPI) {
     if ($('winMaxBtn')) $('winMaxBtn').title = s.isMaximized ? '还原窗口' : '最大化';
   });
   window.desktopAPI.onTrayToggleVoice(() => { setDspOn(!state.dspOn); });
+  window.desktopAPI.onHotkeyToggleVoice(() => {
+    setDspOn(!state.dspOn);
+    toast(state.dspOn ? '变声已开启' : '变声已关闭（原声直通）', state.hotkeyEnabled ? '快捷键 ' + formatAccelForDisplay(state.hotkeyAccel) : '');
+  });
 }
 
 // ---------------- Self-check for CI (Windows packaged exe) ----------------
@@ -1109,10 +1789,14 @@ function measureSyllableEnvCorr(ratio) {
 window.__appSmokeTest = async function () {
   const out = { presetCount: PRESETS.length, proFieldCount: PRO_FIELDS.length };
   try {
-    out.cards = document.querySelectorAll('.v-card').length;
+    out.cards = document.querySelectorAll('#voiceGrid .v-card[data-vid]').length;
     out.inDefaultText = $('inMicSelect').options[0].textContent;
     out.outDefaultText = $('outSpkSelect').options[0].textContent;
-    out.noEarUi = !document.getElementById('earSwitch') && !$('earVolSlider');
+    out.earDefaultText = $('earSpkSelect').options[0].textContent;
+    out.hasEarUi = Boolean($('earSwitch') && $('earSpkSelect') && $('earVuBars') && $('earOnlyDspSwitch'));
+    out.earDefaultOff = state.earOn === false && state.earOnlyDsp === true;
+    out.earSegCount = document.querySelectorAll('#earVuBars .vu-seg').length;
+    out.hasVolSliders = Boolean($('outVolSlider') && $('earVolSlider'));
     out.hasSplitSwitches = !document.getElementById('mainSwitch') && Boolean($('inRecSwitch') && $('outPlaySwitch') && $('dspSwitch'));
     out.splitLabels = ['inRecSwitch', 'outPlaySwitch', 'dspSwitch'].map(id => $(id).getAttribute('aria-label')).join('/');
     out.lightThemeDefault = !document.documentElement.classList.contains('dark') && getComputedStyle(document.documentElement).backgroundColor === 'rgb(255, 255, 255)';
@@ -1124,9 +1808,11 @@ window.__appSmokeTest = async function () {
       out.windowState = await window.desktopAPI.getWindowState();
     }
     out.fPlus12 = await renderPitchFreq(Math.pow(2, 12 / 12));
+    out.fPlus8 = await renderPitchFreq(Math.pow(2, 8 / 12));
     out.fMinus12 = await renderPitchFreq(Math.pow(2, -12 / 12));
     out.envCorrMinus35 = measureSyllableEnvCorr(Math.pow(2, -3.5 / 12));
     out.envCorrPlus5 = measureSyllableEnvCorr(Math.pow(2, 5 / 12));
+    out.envCorrPlus12 = measureSyllableEnvCorr(2);
     out.ratioClean = await renderGritHarmonicRatio(0);
     out.ratioDrive = await renderGritHarmonicRatio(60);
     const rn = await Rnnoise.load();
@@ -1134,10 +1820,154 @@ window.__appSmokeTest = async function () {
     const frame = new Float32Array(480).fill(1200);
     st.processFrame(frame);
     out.denoiseOk = true;
+    const helium = PRESETS.find(p => p.id === 'v_hel');
+    out.heliumOk = Boolean(helium) && helium.params.pitch === 8 && helium.params.formant === 5 && helium.params.bass === -3 && helium.params.bright === 5 && !helium.params.reverb && !helium.params.delay && Math.abs(out.fPlus8 - 349.23) / 349.23 < 0.02;
+
+    // Ear monitor gating + main volume math test (restores state afterwards).
+    const savedGate = { earOn: state.earOn, earOnlyDsp: state.earOnlyDsp, dspOn: state.dspOn, earVol: state.earVol, outPlayOn: state.outPlayOn, outVol: state.outVol };
+    state.earOn = true; state.earVol = 50; state.earOnlyDsp = true; state.dspOn = false;
+    const earMutedWhenDspOff = computeEarGain() === 0;
+    state.dspOn = true;
+    const earOnWhenDspOn = Math.abs(computeEarGain() - 0.5) < 1e-6;
+    state.earOnlyDsp = false; state.dspOn = false;
+    const earOriginalWhenUnrestricted = Math.abs(computeEarGain() - 0.5) < 1e-6;
+    state.earOn = false;
+    const earMutedWhenSwitchOff = computeEarGain() === 0;
+    state.outPlayOn = true; state.outVol = 80;
+    const outVolMathOk = Math.abs(computeOutGain() - 0.8) < 1e-6;
+    state.outPlayOn = false;
+    const outMuteOk = computeOutGain() === 0;
+    Object.assign(state, savedGate);
+    applyOutputGains(true);
+    out.gateOk = earMutedWhenDspOff && earOnWhenDspOn && earOriginalWhenUnrestricted && earMutedWhenSwitchOff && outVolMathOk && outMuteOk;
+
+    // Manage-mode, unified delete, tuner modal cancel/save, and 30-day trash restore round-trip (restores state afterwards).
+    const snap = {
+      params: { ...state.params }, sel: state.selectedPresetId, fx: state.fxStyleId,
+      custom: state.customPresets.slice(), mode: state.mode, hidden: state.hiddenBuiltinIds.slice(), trash: state.presetTrash.slice(),
+    };
+    try {
+      state.customPresets = []; state.hiddenBuiltinIds = []; state.presetTrash = [];
+      state.mode = 'preset';
+      // 1. Manage mode: built-in cards also get '-' delete button and + 新增 card appears
+      setManageMode(true);
+      const builtinDelCount = document.querySelectorAll('#voiceGrid .v-del-btn').length;
+      const addCardOk = Boolean($('addPresetCardBtn')) && $('manageModeBtn').textContent === '完成';
+
+      // 2. Delete a builtin preset via its '-' button -> hidden and in trash
+      const alienDelBtn = document.querySelector('#voiceGrid [data-vid="v_alien"] .v-del-btn');
+      alienDelBtn.click();
+      const builtinDeleted = !document.querySelector('#voiceGrid [data-vid="v_alien"]') && state.hiddenBuiltinIds.includes('v_alien') && state.presetTrash.length === 1;
+
+      // 3. Add via manage-mode + card -> tuner modal defaults to current params, edit then CANCEL restores
+      editParam('pitch', -2.5);
+      $('addPresetCardBtn').click();
+      const defaultLoaded = $('tunerPitchNum').value === '-2.5' && isTunerOpen();
+      $('tunerPitchNum').value = '6';
+      $('tunerPitchNum').dispatchEvent(new Event('input', { bubbles: true }));
+      const editedLive = state.params.pitch === 6;
+      $('cancelTunerPresetBtn').click();
+      const cancelRestored = !isTunerOpen() && state.params.pitch === -2.5 && state.customPresets.length === 0;
+
+      // 4. Re-open via manage top '+ 新增' button, edit pro field + pitch, confirm saves preset
+      $('manageAddBtn').click();
+      $('tunerPitchNum').value = '3.5';
+      $('tunerPitchNum').dispatchEvent(new Event('input', { bubbles: true }));
+      $('t_pv_reverb').value = '25';
+      $('t_pv_reverb').dispatchEvent(new Event('input', { bubbles: true }));
+      $('tunerPresetNameInput').value = '自检调音预设';
+      $('confirmTunerPresetBtn').click();
+      const savedAfterConfirm = !isTunerOpen() && !state.presetManageMode && state.customPresets.length === 1
+        && state.customPresets[0].params.pitch === 3.5 && state.customPresets[0].params.reverb === 25
+        && Boolean(document.querySelector('#voiceGrid .v-card[data-vid="' + state.customPresets[0].id + '"]'));
+      const newCustomId = state.customPresets[0].id;
+
+      // 5. Delete custom preset via '-' too -> goes to trash; then restore BOTH builtin and custom from trash UI
+      setManageMode(true);
+      document.querySelector('#voiceGrid [data-vid="' + newCustomId + '"] .v-del-btn').click();
+      const bothInTrash = state.presetTrash.length === 2 && state.customPresets.length === 0 && state.hiddenBuiltinIds.length === 1;
+      $('recentDeletedBtn').click();
+      const trashRows = document.querySelectorAll('#trashList [data-restore-key]').length;
+      // Restore custom (most recent is first in list)
+      const customKey = state.presetTrash.find(t => t.origin === 'custom').key;
+      document.querySelector('#trashList [data-restore-key="' + customKey + '"]').click();
+      const builtinKey = state.presetTrash.find(t => t.origin === 'builtin').key;
+      document.querySelector('#trashList [data-restore-key="' + builtinKey + '"]').click();
+      closeTrashDialog();
+      const bothRestored = state.presetTrash.length === 0 && state.hiddenBuiltinIds.length === 0 && state.customPresets.length === 1
+        && Boolean(document.querySelector('#voiceGrid [data-vid="v_alien"]')) && Boolean(document.querySelector('#voiceGrid [data-vid="' + newCustomId + '"]'));
+
+      // 5.5 Optional icon upload in tuner modal: synthesize PNG file, resize, save, delete & restore keeps icon
+      const cnv = document.createElement('canvas'); cnv.width = 160; cnv.height = 120;
+      const cx = cnv.getContext('2d'); cx.fillStyle = '#ef4444'; cx.fillRect(0, 0, 160, 120); cx.fillStyle = '#2563eb'; cx.beginPath(); cx.arc(80, 60, 40, 0, Math.PI * 2); cx.fill();
+      const blob = await new Promise(r => cnv.toBlob(r, 'image/png'));
+      const iconFile = new File([blob], 'test-icon.png', { type: 'image/png' });
+      openTunerPresetDialog();
+      const iconHandled = await handleTunerIconFile(iconFile);
+      const previewIsData = $('tunerIconPreview').src.startsWith('data:image/png');
+      $('tunerPresetNameInput').value = '带图图标预设';
+      confirmTunerPresetDialog();
+      const iconPreset = state.customPresets.find(p => p.cn === '带图图标预设');
+      const iconSaved = Boolean(iconPreset && iconPreset.hasCustomIcon && iconPreset.img.startsWith('data:image/png') && iconPreset.img.length < 30000);
+      deletePresetById(iconPreset.id);
+      const iconTrashKey = state.presetTrash.find(t => t.preset.id === iconPreset.id).key;
+      restoreTrashItem(iconTrashKey);
+      const iconRestoredP = state.customPresets.find(p => p.cn === '带图图标预设');
+      const iconRestoreOk = Boolean(iconRestoredP && iconRestoredP.hasCustomIcon && iconRestoredP.img === iconPreset.img);
+      // Reset non-custom smoke grid back to clean for remaining checks
+      if (iconRestoredP) state.customPresets = state.customPresets.filter(p => p.id !== iconRestoredP.id);
+      buildPresetsView();
+
+      // 6. 30-day expiry prunes stale trash items
+      state.presetTrash.push({ key: 'tr_old_test', origin: 'custom', preset: { id: 'u_old', cn: '过期', params: {} }, deletedAt: Date.now() - 31 * 24 * 3600 * 1000 });
+      pruneExpiredTrash();
+      const expiryOk = !state.presetTrash.some(t => t.key === 'tr_old_test');
+
+      out.customDbg = { builtinDelCount, addCardOk, builtinDeleted, defaultLoaded, editedLive, cancelRestored, savedAfterConfirm, bothInTrash, trashRows, bothRestored, iconHandled, previewIsData, iconSaved, iconRestoreOk, expiryOk };
+      out.customOk = builtinDelCount === 19 && addCardOk && builtinDeleted && defaultLoaded && editedLive && cancelRestored && savedAfterConfirm && bothInTrash && trashRows === 2 && bothRestored && iconHandled && previewIsData && iconSaved && iconRestoreOk && expiryOk;
+    } finally {
+      closeTunerPresetDialog(false);
+      closeTrashDialog();
+      state.customPresets = snap.custom; state.selectedPresetId = snap.sel; state.fxStyleId = snap.fx;
+      state.params = snap.params; state.mode = snap.mode; state.hiddenBuiltinIds = snap.hidden; state.presetTrash = snap.trash;
+      state.presetManageMode = false;
+      syncParamsToAllSliders(); applyParamsToAudio(true); buildPresetsView(); updateSyncTag(); setMode(snap.mode); saveState();
+    }
+
+    out.accelFmtOk = keyEventToAccelerator({ key: 'v', ctrlKey: true, shiftKey: true, metaKey: false, altKey: false }) === 'CommandOrControl+Shift+V'
+      && keyEventToAccelerator({ key: 'F8', ctrlKey: false, shiftKey: false, metaKey: false, altKey: false }) === 'F8'
+      && keyEventToAccelerator({ key: 'a', ctrlKey: false, shiftKey: false, metaKey: false, altKey: false }) === null
+      && keyEventToAccelerator({ key: 'Control', ctrlKey: true, shiftKey: false, metaKey: false, altKey: false }) === null;
+
+    out.hotkeyIpcOk = false;
+    if (window.desktopAPI) {
+      const r = await window.desktopAPI.setHotkey({ enabled: true, accelerator: 'CommandOrControl+Shift+F9' });
+      const g = await window.desktopAPI.getHotkey();
+      const registered = Boolean(r && r.ok && g && g.enabled && g.accelerator === 'CommandOrControl+Shift+F9');
+      await applyHotkeySetting();
+      out.hotkeyIpcOk = registered;
+    }
+
+    // Updater bridge & manual-only state/UI rendering test (no network call)
+    out.updateBridgeOk = Boolean(window.desktopAPI && window.desktopAPI.getUpdateState && window.desktopAPI.checkUpdate && window.desktopAPI.downloadUpdate && window.desktopAPI.installUpdate && window.desktopAPI.onUpdateState);
+    out.updateAutoFlagsOff = false;
+    if (out.updateBridgeOk) {
+      const us = await window.desktopAPI.getUpdateState();
+      out.updateAutoFlagsOff = Boolean(us) && us.autoDownload === false && us.autoInstallOnAppQuit === false && us.status === 'idle';
+      renderUpdateUi({ ...us, status: 'available', availableVersion: '9.9.9' });
+      const availUiOk = !$('updateActionBtn').classList.contains('hidden-x') && $('updateActionBtn').textContent === '下载更新';
+      renderUpdateUi({ ...us, status: 'downloading', progress: 55, availableVersion: '9.9.9' });
+      const dlUiOk = $('updateActionBtn').classList.contains('hidden-x') && !$('updateProgressWrap').classList.contains('hidden-x') && $('updateProgressBar').style.width === '55%';
+      renderUpdateUi({ ...us, status: 'downloaded', progress: 100, availableVersion: '9.9.9' });
+      const doneUiOk = !$('updateActionBtn').classList.contains('hidden-x') && $('updateActionBtn').textContent === '立即重启安装';
+      renderUpdateUi(us);
+      out.updateAutoFlagsOff = out.updateAutoFlagsOff && availUiOk && dlUiOk && doneUiOk;
+    }
+
     const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02 && out.envCorrMinus35 > 0.94 && out.envCorrPlus5 > 0.94;
     const driveOk = out.ratioDrive > Math.max(0.05, out.ratioClean * 20);
     out.errors = window.__jsErrors.slice();
-    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.noEarUi && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.errors.length === 0;
+    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
   } catch (e) {
     out.ok = false;
     out.error = String(e && e.stack || e);
@@ -1155,6 +1985,9 @@ document.querySelectorAll('[data-nudge]').forEach(b => b.addEventListener('click
   syncMainPitchSlider();
 }));
 initConsoleSliders();
+initTunerControls();
+initVolumeAndEarControls();
+initHotkeyControls();
 buildPresetsView();
 applyTheme();
 syncParamsToAllSliders();
@@ -1166,6 +1999,7 @@ setMode('preset');
   if (window.desktopAPI) {
     try {
       await window.desktopAPI.setAlwaysOnTop(state.alwaysOnTop);
+      await applyHotkeySetting();
       $('appVersionText').textContent = 'v' + await window.desktopAPI.getVersion();
       const li = await window.desktopAPI.getLoginItem();
       loginSwBtn.setAttribute('aria-checked', li ? 'true' : 'false');

@@ -19,6 +19,22 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   uninstall: () => ipcRenderer.invoke('app:uninstall'),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
   reportVoiceState: (on) => ipcRenderer.send('voice:state', on),
+  setHotkey: (cfg) => ipcRenderer.invoke('hotkey:set', cfg),
+  getHotkey: () => ipcRenderer.invoke('hotkey:get'),
+  getUpdateState: () => ipcRenderer.invoke('update:get-state'),
+  checkUpdate: () => ipcRenderer.invoke('update:check'),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  onUpdateState: (cb) => {
+    const fn = (_e, s) => cb(s);
+    ipcRenderer.on('update:state', fn);
+    return () => ipcRenderer.removeListener('update:state', fn);
+  },
+  onHotkeyToggleVoice: (cb) => {
+    const fn = () => cb();
+    ipcRenderer.on('hotkey:toggle-voice', fn);
+    return () => ipcRenderer.removeListener('hotkey:toggle-voice', fn);
+  },
   onWindowState: (cb) => {
     const fn = (_e, s) => cb(s);
     ipcRenderer.on('win:state', fn);

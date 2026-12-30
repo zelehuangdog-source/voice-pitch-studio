@@ -1,6 +1,6 @@
 {
   "name": "voice-pitch-studio",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "实时变调助手 - Windows 11 实时变声、专业调音台与 AI 降噪桌面工具",
   "main": "src/main/main.js",
   "author": "huangzele",
@@ -55,6 +55,16 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "实时变调助手"
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "zelehuangdog-source",
+        "repo": "voice-pitch-studio"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
   }
 }

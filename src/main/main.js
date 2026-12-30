@@ -2,10 +2,11 @@
  * Electron main process for 实时变调助手 (Windows 11 desktop voice changer).
  * Owns the frameless window, system tray, login item, permissions, and smoke-test runner.
  */
-const { app, BrowserWindow, Tray, Menu, ipcMain, session, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, session, shell, nativeImage, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const { createUpdateManager } = require('./updater');
 
 // Keep Web Audio processing at full speed while window is minimized or hidden to tray.
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -23,6 +24,11 @@ let mainWindow = null;
 let tray = null;
 let trayVoiceItem = null;
 let isQuitting = false;
+let currentHotkey = null;
+let updateManager = null;
+const onGlobalHotkey = () => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hotkey:toggle-voice');
+};
 
 function resourcePath(fileName) {
   if (app.isPackaged) return path.join(process.resourcesPath, fileName);
@@ -149,6 +155,26 @@ function registerPermissions() {
   ses.setPermissionCheckHandler((_wc, permission) => allowMedia(permission));
 }
 
+// Atomically swap global hotkey so a failed/conflicting new key never drops a working old one.
+function applyGlobalHotkey(cfg) {
+  const wantEnabled = Boolean(cfg && cfg.enabled && cfg.accelerator);
+  if (!wantEnabled) {
+    if (currentHotkey) { try { globalShortcut.unregister(currentHotkey); } catch (e) {} }
+    currentHotkey = null;
+    return { ok: true, enabled: false, accelerator: '' };
+  }
+  const accel = String(cfg.accelerator).slice(0, 64);
+  if (currentHotkey === accel) return { ok: true, enabled: true, accelerator: currentHotkey };
+  let registered = false;
+  try { registered = globalShortcut.register(accel, onGlobalHotkey); } catch (e) { registered = false; }
+  if (!registered) {
+    return { ok: false, enabled: Boolean(currentHotkey), accelerator: currentHotkey || '', error: '快捷键已被其它软件占用或不被系统支持' };
+  }
+  if (currentHotkey && currentHotkey !== accel) { try { globalShortcut.unregister(currentHotkey); } catch (e) {} }
+  currentHotkey = accel;
+  return { ok: true, enabled: true, accelerator: currentHotkey };
+}
+
 function registerIpc() {
   ipcMain.handle('win:minimize', () => { if (mainWindow) mainWindow.minimize(); return true; });
   ipcMain.handle('win:restore', () => { if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); } return true; });
@@ -209,7 +235,11 @@ function registerIpc() {
 
   ipcMain.on('voice:state', (_e, on) => {
     if (trayVoiceItem) trayVoiceItem.checked = Boolean(on);
+    if (tray) tray.setToolTip('实时变调助手 · ' + (on ? '变声中' : '原声直通'));
   });
+
+  ipcMain.handle('hotkey:set', (_e, cfg) => applyGlobalHotkey(cfg));
+  ipcMain.handle('hotkey:get', () => ({ enabled: Boolean(currentHotkey), accelerator: currentHotkey || '' }));
 }
 
 async function runSmokeTest() {
@@ -239,6 +269,14 @@ async function runSmokeTest() {
       result.uninstallUi = unInfo;
       if (!unInfo.rowVisible) result.ok = false;
     }
+    if (result) {
+      result.updateMainState = updateManager ? updateManager.getState() : null;
+      if (app.isPackaged) {
+        const uPath = path.join(process.resourcesPath, 'app-update.yml');
+        result.appUpdateYmlOk = fs.existsSync(uPath) && fs.readFileSync(uPath, 'utf8').includes('zelehuangdog-source');
+      } else result.appUpdateYmlOk = true;
+      if (!result.appUpdateYmlOk || !result.updateBridgeOk || !result.updateAutoFlagsOff) result.ok = false;
+    }
     clearTimeout(guard);
     fs.writeFileSync(outFile, JSON.stringify(result, null, 2));
     console.log('SMOKE_RESULT ' + JSON.stringify(result));
@@ -262,6 +300,13 @@ if (!gotLock && !isSmokeTest) {
   app.whenReady().then(() => {
     registerPermissions();
     registerIpc();
+    updateManager = createUpdateManager({
+      ipcMain,
+      isPackaged: app.isPackaged && process.platform === 'win32',
+      currentVersion: app.getVersion(),
+      getWindow: () => mainWindow,
+      onBeforeInstall: () => { isQuitting = true; },
+    });
     createWindow();
     if (!isSmokeTest) createTray();
 
@@ -272,5 +317,5 @@ if (!gotLock && !isSmokeTest) {
   });
 
   app.on('before-quit', () => { isQuitting = true; });
-  app.on('will-quit', () => { if (tray) { tray.destroy(); tray = null; } });
+  app.on('will-quit', () => { globalShortcut.unregisterAll(); if (tray) { tray.destroy(); tray = null; } });
 }

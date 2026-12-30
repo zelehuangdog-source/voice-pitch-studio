@@ -29,6 +29,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "dist/win-unpacked/resources/app-update.yml")) {
+            Write-Error "app-update.yml missing from packaged resources"
+            exit 1
+          }
+          if (-not (Test-Path "dist/latest.yml")) {
+            Write-Error "dist/latest.yml missing"
+            exit 1
+          }
           $app = Get-ChildItem "dist/win-unpacked" -Filter "*.exe" | Where-Object { $_.Name -notlike "*elevate*" } | Select-Object -First 1
           if (-not $app) {
             Get-ChildItem "dist/win-unpacked" | Format-Table
@@ -72,4 +80,4 @@ jobs:
           VERSION=$(node -p "require('./package.json').version")
           TAG="v$VERSION"
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" dist/*.exe --title "实时变调助手 $TAG" --notes-file release-notes.md
+          gh release create "$TAG" dist/*.exe dist/*.exe.blockmap dist/latest.yml --title "实时变调助手 $TAG" --notes-file release-notes.md

@@ -40,7 +40,7 @@ const state = {
   fxStyleId: 'default',
   inRecOn: true,
   outPlayOn: true,
-  dspOn: true,
+  dspOn: false,
   aiDenoise: false,
   proOpen: false,
   alwaysOnTop: false,
@@ -84,6 +84,8 @@ const hadSavedState = (() => {
       if (typeof s.outPlayOn === 'boolean') state.outPlayOn = s.outPlayOn;
       if (typeof s.dspOn === 'boolean') state.dspOn = s.dspOn;
       else if (typeof s.voiceOn === 'boolean') state.dspOn = s.voiceOn;
+      // 「原声输出」预设始终对应原声直通（变声算法关），兼容旧版误存 dspOn=true 的状态
+      if (state.selectedPresetId === 'p_origin') state.dspOn = false;
       if (typeof s.aiDenoise === 'boolean') state.aiDenoise = s.aiDenoise;
       if (typeof s.alwaysOnTop === 'boolean') state.alwaysOnTop = s.alwaysOnTop;
       if (typeof s.inDeviceId === 'string') state.inDeviceId = s.inDeviceId;
@@ -139,6 +141,8 @@ window.__vpsAudioSnapshot = () => ({
   audioState: audioCtx && audioCtx.state,
   outGainVal: outGain ? outGain.gain.value : null,
   earGainVal: earGain ? earGain.gain.value : null,
+  earBypassGainVal: earGainBypass ? earGainBypass.gain.value : null,
+  earSameAsMainOut: earSameAsMainOut,
   dspGainVal: dspOutGain ? dspOutGain.gain.value : null,
   bypassGainVal: bypassGain ? bypassGain.gain.value : null,
   outPaused: outAudioEl ? outAudioEl.paused : null,
@@ -363,7 +367,8 @@ let pitchNode = null, formant1 = null, formant2 = null, bassNode = null, growlNo
 let driveDryGain = null, preDriveGain = null, driveShaper = null, driveWetGain = null;
 let robotDry = null, robotWet = null, robotMod = null, fxBus = null, wetRevGain = null, dryGain = null, outSum = null, outGain = null, convolver = null, revPreDelay = null, revLP = null, delayHP = null, delayLP = null, raspNode = null;
 let delayNode = null, delayFb = null, delayWet = null, pullGuardGain = null, dspOutGain = null, bypassGain = null;
-let outStreamDest = null, outAudioEl = null, earStreamDest = null, earAudioEl = null, earGain = null;
+let outStreamDest = null, outAudioEl = null, earStreamDest = null, earAudioEl = null, earGain = null, earGainDsp = null, earGainBypass = null;
+let earSameAsMainOut = false, defaultOutGroupId = '';
 let irCacheDecay = null, irCacheKey = '', irTimer = null, curRatio = 1.0;
 let rnState = null, rnInstance = null, rnLoadPromise = null, inR = 0, inW = 0, outR = 0, outW = 0, ringPrimed = false;
 
@@ -393,7 +398,7 @@ function initGraph() {
     const in0 = e.inputBuffer.getChannelData(0);
     if (!state.aiDenoise || !rnInstance || !rnState) {
       for (let i = 0; i < out.length; i++) out[i] = in0[i] || 0;
-      ringPrimed = false;
+      inR = 0; inW = 0; outR = 0; outW = 0; ringPrimed = false;
       return;
     }
     for (let i = 0; i < in0.length; i++) {
@@ -461,6 +466,8 @@ function initGraph() {
   outSum = audioCtx.createGain(); outSum.gain.value = 1;
   outGain = audioCtx.createGain(); outGain.gain.value = computeOutGain();
   earGain = audioCtx.createGain(); earGain.gain.value = computeEarGain();
+  earGainDsp = audioCtx.createGain(); earGainDsp.gain.value = 1;
+  earGainBypass = audioCtx.createGain(); earGainBypass.gain.value = computeEarBypassGain();
   dspOutGain = audioCtx.createGain(); dspOutGain.gain.value = state.dspOn ? 1 : 0;
   bypassGain = audioCtx.createGain(); bypassGain.gain.value = state.dspOn ? 0 : 1;
 
@@ -490,10 +497,14 @@ function initGraph() {
   outGain.connect(outStreamDest); outGain.connect(playAnalyser);
   outAudioEl = new Audio(); outAudioEl.autoplay = true; outAudioEl.srcObject = outStreamDest.stream;
 
-  // Ear monitor taps outSum before outGain: when 仅变声时输出 is on, earGain gates to 0 while dspOn is off
-  // (so bypass never reaches ear); when off, earGain passes outSum in both processed and bypass modes.
+  // Ear monitor takes two physically separate taps:
+  //   dspOutGain  -> earGainDsp    (processed voice only; dspOutGain itself is 0 when dspOn is off)
+  //   bypassGain  -> earGainBypass (original bypass voice only; earGainBypass is 0 whenever earOnlyDsp is on)
+  // Both merge into earGain (ear switch + ear volume). Bypass can never enter ear when earOnlyDsp is enabled.
   earAnalyser = audioCtx.createAnalyser(); earAnalyser.fftSize = 1024;
-  outSum.connect(earGain); earGain.connect(earAnalyser);
+  dspOutGain.connect(earGainDsp); earGainDsp.connect(earGain);
+  bypassGain.connect(earGainBypass); earGainBypass.connect(earGain);
+  earGain.connect(earAnalyser);
   earStreamDest = audioCtx.createMediaStreamDestination(); earGain.connect(earStreamDest);
   earAudioEl = new Audio(); earAudioEl.autoplay = true; earAudioEl.srcObject = earStreamDest.stream;
 
@@ -508,22 +519,27 @@ function initGraph() {
 function computeOutGain() {
   return state.outPlayOn ? state.outVol / 100 : 0;
 }
-/** 耳返实际增益：受耳返开关、耳返音量控制；开启「仅变声时输出」时，变声算法关闭期间耳返恒为 0 */
+/** 耳返主增益：耳返开关打开且未因与主输出同设备去重时，按耳返音量输出 */
 function computeEarGain() {
-  if (!state.earOn) return 0;
-  if (state.earOnlyDsp && !state.dspOn) return 0;
+  if (!state.earOn || earSameAsMainOut) return 0;
   return state.earVol / 100;
+}
+/** 耳返原声支路增益：开启「仅变声时输出」时恒为 0，物理阻断原声进入耳返 */
+function computeEarBypassGain() {
+  return state.earOnlyDsp ? 0 : 1;
 }
 function applyOutputGains(force) {
   syncEarAndVolumeUi();
   if (!audioCtx || !outGain) return;
   const t = audioCtx.currentTime;
-  const outM = computeOutGain(), earM = computeEarGain(), dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1;
+  const outM = computeOutGain(), earM = computeEarGain(), earByM = computeEarBypassGain(), dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1;
   if (force) {
-    outGain.gain.value = outM; earGain.gain.value = earM; dspOutGain.gain.value = dspM; bypassGain.gain.value = bypM;
+    outGain.gain.value = outM; earGain.gain.value = earM; earGainBypass.gain.value = earByM;
+    dspOutGain.gain.value = dspM; bypassGain.gain.value = bypM;
   } else {
     outGain.gain.setTargetAtTime(outM, t, 0.02);
     earGain.gain.setTargetAtTime(earM, t, 0.02);
+    earGainBypass.gain.setTargetAtTime(earByM, t, 0.02);
     dspOutGain.gain.setTargetAtTime(dspM, t, 0.02);
     bypassGain.gain.setTargetAtTime(bypM, t, 0.02);
   }
@@ -587,23 +603,45 @@ async function setMediaSink(el, deviceId) {
   }
 }
 
+async function refreshDefaultOutGroup() {
+  try {
+    const ds = await navigator.mediaDevices.enumerateDevices();
+    const def = ds.find(d => d.kind === 'audiooutput' && d.deviceId === 'default');
+    defaultOutGroupId = (def && def.groupId) || '';
+  } catch (e) {}
+}
+
+function targetOutGroup(deviceId) {
+  if (!deviceId || deviceId === 'default') return defaultOutGroupId ? 'g:' + defaultOutGroupId : '__default__';
+  const found = cachedOutputs.find(d => d.deviceId === deviceId);
+  return (found && found.groupId) ? 'g:' + found.groupId : deviceId;
+}
+
 async function applySinkIds() {
-  await Promise.all([
+  await refreshDefaultOutGroup();
+  earSameAsMainOut = targetOutGroup(state.outDeviceId) === targetOutGroup(state.earDeviceId);
+  const [outOk, earOk] = await Promise.all([
     setMediaSink(outAudioEl, state.outDeviceId || ''),
     setMediaSink(earAudioEl, state.earDeviceId || ''),
   ]);
+  applyOutputGains();
+  return { outOk, earOk };
 }
 
-async function ensureOutputsPlaying() {
+async function ensureOutputsPlaying(notifySinkError) {
   initGraph();
-  await applySinkIds();
+  const sinks = await applySinkIds();
   if (outAudioEl) {
     if (state.outPlayOn) { try { await outAudioEl.play(); } catch (e) {} }
     else outAudioEl.pause();
   }
   if (earAudioEl) {
-    if (state.earOn) { try { await earAudioEl.play(); } catch (e) {} }
+    if (state.earOn && !earSameAsMainOut) { try { await earAudioEl.play(); } catch (e) {} }
     else earAudioEl.pause();
+  }
+  if (notifySinkError) {
+    if (!sinks.outOk && state.outDeviceId) toast('主输出设备连接失败', '无法切换到所选主输出（虚拟声卡可能未启用或被拔出），声音暂走系统默认输出');
+    else if (!sinks.earOk && state.earDeviceId) toast('耳返设备连接失败', '无法切换到所选耳返设备（可能被拔出），请重新选择耳返设备');
   }
 }
 
@@ -851,15 +889,24 @@ function setDspOn(on) {
   saveState();
 }
 
+/** 加载 RNNoise 模型并创建降噪状态实例；冷启动恢复开启状态与手动开启共用 */
+async function ensureDenoiseReady() {
+  const rn = rnInstance || (await rnLoadPromise);
+  if (!rnInstance) rnInstance = rn;
+  if (!rnState) rnState = rn.createDenoiseState();
+  inR = 0; inW = 0; outR = 0; outW = 0; ringPrimed = false;
+  return Boolean(rnState);
+}
+
 async function toggleDenoise() {
   const next = !state.aiDenoise;
   if (next) {
     try {
-      const rn = rnInstance || (await rnLoadPromise);
-      if (!rnInstance) rnInstance = rn;
-      if (!rnState) rnState = rn.createDenoiseState();
-      inR = 0; inW = 0; outR = 0; outW = 0; ringPrimed = false;
+      await ensureDenoiseReady();
       state.aiDenoise = true;
+      syncTopButtons();
+      saveState();
+      applyParamsToAudio();
       await syncEngineRunning();
       toast('AI 降噪已开启', '正在过滤键盘、鼠标与风扇噪音');
     } catch (e) {
@@ -1257,7 +1304,8 @@ function selectPreset(id, fromClick) {
   state.params = { ...BASE_PARAMS, ...p.params };
   state.selectedPresetId = id;
   state.fxStyleId = p.isCustom ? (p.fxStyleId || 'default') : id;
-  state.dspOn = true;
+  // 「原声输出」预设等同于关闭变声算法：走干净原声直通，并让「仅变声时输出」的耳返静音
+  state.dspOn = id !== 'p_origin';
   syncParamsToAllSliders();
   applyParamsToAudio(); syncTopButtons(); refreshPresetSelection(); updateSyncTag(); saveState();
   syncEngineRunning();
@@ -1361,7 +1409,7 @@ function vuLoop() {
   if (!rawAnalyser || !playAnalyser) { vuRaf = null; return; }
   const buf = new Float32Array(rawAnalyser.fftSize);
   const inOff = !state.inRecOn || !micStream, outOff = !state.outPlayOn || !state.inRecOn || !micStream;
-  const earOff = !state.earOn || (state.earOnlyDsp && !state.dspOn) || inOff;
+  const earOff = !state.earOn || earSameAsMainOut || (state.earOnlyDsp && !state.dspOn) || inOff;
   const inDb = inOff ? -60 : meterDb(rawAnalyser, buf), outDb = outOff ? -60 : meterDb(playAnalyser, buf);
   const earDb = earOff || !earAnalyser ? -60 : meterDb(earAnalyser, buf);
   const inT = inOff ? 0 : ((inDb + 60) / 60) * 24, outT = outOff ? 0 : ((outDb + 60) / 60) * 24, earT = earOff ? 0 : ((earDb + 60) / 60) * 24;
@@ -1403,13 +1451,12 @@ function vuLoop() {
     const earSt = $('earVuStatus');
     if (!state.earOn) {
       $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返已关闭'; earSt.style.color = mutedCol;
+    } else if (earSameAsMainOut) {
+      $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返与主输出同设备（已由主输出播放，耳返去重）；单独选耳机可测耳返'; earSt.style.color = '#d97706';
     } else if (state.earOnlyDsp && !state.dspOn) {
-      $('earVuDb').textContent = '-- dB'; earSt.textContent = '变声关闭 · 耳返静音（仅变声模式）'; earSt.style.color = mutedCol;
+      $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返已静音（仅变声时输出，当前变声关闭）'; earSt.style.color = mutedCol;
     } else if (inOff) {
       $('earVuDb').textContent = '-- dB'; earSt.textContent = '无输入信号（输入录制或麦克风未开启）'; earSt.style.color = mutedCol;
-    } else if (state.outPlayOn && state.earDeviceId === state.outDeviceId) {
-      $('earVuDb').textContent = (earDb <= -59 ? '--' : Math.round(earDb)) + ' dB';
-      earSt.textContent = '正在耳返（与主输出同设备会叠音）'; earSt.style.color = '#d97706';
     } else {
       $('earVuDb').textContent = (earDb <= -59 ? '--' : Math.round(earDb)) + ' dB';
       const label = state.dspOn ? '正在向耳返设备播放变声' : '耳返正在播放原声（未限变声）';
@@ -1435,7 +1482,7 @@ async function refreshDevices() {
   try {
     const devs = await navigator.mediaDevices.enumerateDevices();
     cachedInputs = devs.filter(d => d.kind === 'audioinput');
-    cachedOutputs = devs.filter(d => d.kind === 'audiooutput').map(d => ({ deviceId: d.deviceId, label: d.label || '输出设备', isVc: isVirtualCableLabel(d.label || '') }));
+    cachedOutputs = devs.filter(d => d.kind === 'audiooutput').map(d => ({ deviceId: d.deviceId, groupId: d.groupId || '', label: d.label || '输出设备', isVc: isVirtualCableLabel(d.label || '') }));
 
     const inSel = $('inMicSelect'), outSel = $('outSpkSelect'), earSel = $('earSpkSelect');
     inSel.innerHTML = '<option value="">跟随系统</option>';
@@ -1458,7 +1505,7 @@ async function refreshDevices() {
 
     const vn = $('vuDevName'); if (vn) vn.textContent = '（检测设备：' + selectedMicLabel() + '）';
     updateVcHint();
-    if (audioCtx) applySinkIds();
+    if (audioCtx) applySinkIds().then(() => ensureOutputsPlaying());
     saveState();
   } catch (e) {}
 }
@@ -1498,12 +1545,12 @@ $('outSpkSelect').addEventListener('change', async () => {
   state.userPickedOut = true;
   saveState();
   updateVcHint();
-  await applySinkIds();
+  await ensureOutputsPlaying(true);
 });
 $('earSpkSelect').addEventListener('change', async () => {
   state.earDeviceId = $('earSpkSelect').value;
   saveState();
-  await applySinkIds();
+  await ensureOutputsPlaying(true);
 });
 
 // ---------------- Theme & settings dialog ----------------
@@ -1823,27 +1870,48 @@ window.__appSmokeTest = async function () {
     const helium = PRESETS.find(p => p.id === 'v_hel');
     out.heliumOk = Boolean(helium) && helium.params.pitch === 8 && helium.params.formant === 5 && helium.params.bass === -3 && helium.params.bright === 5 && !helium.params.reverb && !helium.params.delay && Math.abs(out.fPlus8 - 349.23) / 349.23 < 0.02;
 
-    // Ear monitor gating + main volume math test (restores state afterwards).
-    const savedGate = { earOn: state.earOn, earOnlyDsp: state.earOnlyDsp, dspOn: state.dspOn, earVol: state.earVol, outPlayOn: state.outPlayOn, outVol: state.outVol };
-    state.earOn = true; state.earVol = 50; state.earOnlyDsp = true; state.dspOn = false;
-    const earMutedWhenDspOff = computeEarGain() === 0;
+    // Ear monitor branch gating + main volume math test (restores state afterwards).
+    const savedGate = { earOn: state.earOn, earOnlyDsp: state.earOnlyDsp, dspOn: state.dspOn, earVol: state.earVol, outPlayOn: state.outPlayOn, outVol: state.outVol, earSameAsMainOut: earSameAsMainOut };
+    earSameAsMainOut = false; state.earOn = true; state.earVol = 50;
+    state.earOnlyDsp = true; state.dspOn = false;
+    const bypassBlockedWhenOnlyDsp = computeEarBypassGain() === 0;
     state.dspOn = true;
-    const earOnWhenDspOn = Math.abs(computeEarGain() - 0.5) < 1e-6;
+    const bypassStillBlockedWhenDspOn = computeEarBypassGain() === 0;
     state.earOnlyDsp = false; state.dspOn = false;
-    const earOriginalWhenUnrestricted = Math.abs(computeEarGain() - 0.5) < 1e-6;
-    state.earOn = false;
+    const bypassAllowedWhenUnrestricted = computeEarBypassGain() === 1;
+    const earMasterWhenOn = computeEarGain() === 0.5;
+    state.earOnlyDsp = true;
+    earSameAsMainOut = true;
+    const earDedupSilencesMaster = computeEarGain() === 0;
+    earSameAsMainOut = false; state.earOn = false;
     const earMutedWhenSwitchOff = computeEarGain() === 0;
     state.outPlayOn = true; state.outVol = 80;
     const outVolMathOk = Math.abs(computeOutGain() - 0.8) < 1e-6;
     state.outPlayOn = false;
     const outMuteOk = computeOutGain() === 0;
     Object.assign(state, savedGate);
+    earSameAsMainOut = savedGate.earSameAsMainOut;
     applyOutputGains(true);
-    out.gateOk = earMutedWhenDspOff && earOnWhenDspOn && earOriginalWhenUnrestricted && earMutedWhenSwitchOff && outVolMathOk && outMuteOk;
+    const savedPresetSnap = { sel: state.selectedPresetId, params: { ...state.params }, fx: state.fxStyleId, dspOn: state.dspOn };
+    selectPreset('p_origin', false);
+    const originPresetDspOff = state.dspOn === false && $('dspSwitch').getAttribute('aria-checked') === 'false';
+    selectPreset('v_hel', false);
+    const voicePresetDspOn = state.dspOn === true;
+    Object.assign(state, { selectedPresetId: savedPresetSnap.sel, params: savedPresetSnap.params, fxStyleId: savedPresetSnap.fx, dspOn: savedPresetSnap.dspOn });
+    syncParamsToAllSliders(); applyParamsToAudio(true); syncTopButtons(); refreshPresetSelection(); updateSyncTag();
+    const tbEl = document.querySelector('.win-titlebar');
+    const y0 = window.scrollY;
+    window.scrollTo(0, 500);
+    const tbRect = tbEl.getBoundingClientRect();
+    const titlebarFixedOk = getComputedStyle(tbEl).position === 'fixed' && Math.abs(tbRect.top) < 1;
+    window.scrollTo(0, y0);
+    out.originPresetOk = originPresetDspOff && voicePresetDspOn;
+    out.titlebarFixedOk = titlebarFixedOk;
+    out.gateOk = bypassBlockedWhenOnlyDsp && bypassStillBlockedWhenDspOn && bypassAllowedWhenUnrestricted && earMasterWhenOn && earDedupSilencesMaster && earMutedWhenSwitchOff && outVolMathOk && outMuteOk;
 
     // Manage-mode, unified delete, tuner modal cancel/save, and 30-day trash restore round-trip (restores state afterwards).
     const snap = {
-      params: { ...state.params }, sel: state.selectedPresetId, fx: state.fxStyleId,
+      params: { ...state.params }, sel: state.selectedPresetId, fx: state.fxStyleId, dspOn: state.dspOn,
       custom: state.customPresets.slice(), mode: state.mode, hidden: state.hiddenBuiltinIds.slice(), trash: state.presetTrash.slice(),
     };
     try {
@@ -1928,7 +1996,7 @@ window.__appSmokeTest = async function () {
     } finally {
       closeTunerPresetDialog(false);
       closeTrashDialog();
-      state.customPresets = snap.custom; state.selectedPresetId = snap.sel; state.fxStyleId = snap.fx;
+      state.customPresets = snap.custom; state.selectedPresetId = snap.sel; state.fxStyleId = snap.fx; state.dspOn = snap.dspOn;
       state.params = snap.params; state.mode = snap.mode; state.hiddenBuiltinIds = snap.hidden; state.presetTrash = snap.trash;
       state.presetManageMode = false;
       syncParamsToAllSliders(); applyParamsToAudio(true); buildPresetsView(); updateSyncTag(); setMode(snap.mode); saveState();
@@ -1967,7 +2035,7 @@ window.__appSmokeTest = async function () {
     const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02 && out.envCorrMinus35 > 0.94 && out.envCorrPlus5 > 0.94;
     const driveOk = out.ratioDrive > Math.max(0.05, out.ratioClean * 20);
     out.errors = window.__jsErrors.slice();
-    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
+    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
   } catch (e) {
     out.ok = false;
     out.error = String(e && e.stack || e);
@@ -2004,6 +2072,9 @@ setMode('preset');
       const li = await window.desktopAPI.getLoginItem();
       loginSwBtn.setAttribute('aria-checked', li ? 'true' : 'false');
     } catch (e) {}
+  }
+  if (state.aiDenoise) {
+    try { await ensureDenoiseReady(); } catch (e) { state.aiDenoise = false; }
   }
   await refreshDevices();
   syncTopButtons();

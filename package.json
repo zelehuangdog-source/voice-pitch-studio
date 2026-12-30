@@ -1,6 +1,6 @@
 {
   "name": "voice-pitch-studio",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "实时变调助手 - Windows 11 实时变声、专业调音台与 AI 降噪桌面工具",
   "main": "src/main/main.js",
   "author": "huangzele",

@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
 const { createUpdateManager } = require('./updater');
+const { createRvcManager } = require('./rvc');
 
 // Keep Web Audio processing at full speed while window is minimized or hidden to tray.
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -26,6 +27,7 @@ let trayVoiceItem = null;
 let isQuitting = false;
 let currentHotkey = null;
 let updateManager = null;
+let rvcManager = null;
 const onGlobalHotkey = () => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hotkey:toggle-voice');
 };
@@ -300,6 +302,13 @@ if (!gotLock && !isSmokeTest) {
   app.whenReady().then(() => {
     registerPermissions();
     registerIpc();
+    rvcManager = createRvcManager({
+      ipcMain,
+      dialog: require('electron').dialog,
+      app,
+      shell,
+      getWindow: () => mainWindow,
+    });
     updateManager = createUpdateManager({
       ipcMain,
       isPackaged: app.isPackaged && process.platform === 'win32',
@@ -316,6 +325,13 @@ if (!gotLock && !isSmokeTest) {
     }
   });
 
-  app.on('before-quit', () => { isQuitting = true; });
-  app.on('will-quit', () => { globalShortcut.unregisterAll(); if (tray) { tray.destroy(); tray = null; } });
+  app.on('before-quit', () => {
+    isQuitting = true;
+    if (rvcManager) { try { rvcManager.stop(); } catch (e) {} }
+  });
+  app.on('will-quit', () => {
+    globalShortcut.unregisterAll();
+    if (rvcManager) { try { rvcManager.stop(); } catch (e) {} }
+    if (tray) { tray.destroy(); tray = null; }
+  });
 }

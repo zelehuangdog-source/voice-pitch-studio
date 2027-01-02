@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; font-src 'self' data:; object-src 'none'; base-uri 'self';">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>实时变调助手</title>
 <script src="error-init.js"></script>
@@ -56,10 +56,15 @@
               <button type="button" id="outPlaySwitch" class="switch-x" role="switch" aria-checked="true" aria-label="输出播放"><span class="thumb-x"></span></button>
             </div>
           </div>
-          <div class="sw-group" title="变声算法：关闭时麦克风原声直通输出（不做变调与音效处理），输入与输出开关不受影响">
-            <div class="sw-item" data-toggle-switch="dspSwitch" title="启动 / 关闭变声算法">
-              <span class="sw-label">变声算法</span>
-              <button type="button" id="dspSwitch" class="switch-x" role="switch" aria-checked="true" aria-label="变声算法"><span class="thumb-x"></span></button>
+          <div class="sw-group" title="变声开关：DSP 变声（传统变调音效）与 RVC 变声（AI 模型音色）可单独开启，也可同时开启叠加">
+            <div class="sw-item" data-toggle-switch="dspSwitch" title="开启 / 关闭 DSP 变声">
+              <span class="sw-label">DSP 变声</span>
+              <button type="button" id="dspSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="开启DSP变声"><span class="thumb-x"></span></button>
+            </div>
+            <div class="sw-divider"></div>
+            <div class="sw-item" data-toggle-switch="rvcSwitch" title="开启 / 关闭 RVC AI 模型变声">
+              <span class="sw-label">RVC 变声</span>
+              <button type="button" id="rvcSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="开启RVC变声"><span class="thumb-x"></span></button>
             </div>
           </div>
           <div class="sw-group" title="过滤键盘声、鼠标点击声与风扇底噪，保留人声">
@@ -76,7 +81,7 @@
         <div class="flex items-center justify-between flex-wrap gap-2 mb-3.5">
           <span class="text-xs text-muted-foreground" id="presetGridHint">点击卡片立即应用；所选参数会自动同步到「调音台」</span>
           <div class="flex items-center gap-2 flex-wrap">
-            <span class="text-[11px] text-muted-foreground" id="presetCountText">内置 19 个</span>
+            <span class="text-[11px] text-muted-foreground" id="presetCountText">内置 4 个</span>
             <button type="button" id="manageAddBtn" class="btn btn-outline btn-xs" style="display:none;">+ 新增</button>
             <button type="button" id="recentDeletedBtn" class="btn btn-outline btn-xs">最近删除</button>
             <button type="button" id="manageModeBtn" class="btn btn-outline btn-xs">管理</button>
@@ -90,6 +95,7 @@
         <div class="console-bar">
           <span id="syncTag" class="sync-tag">当前同步预设：原声输出</span>
           <div class="flex items-center gap-2">
+            <button type="button" id="consoleSavePresetBtn" class="btn btn-default btn-sm" title="把当前调音台的参数保存为一个新预设">保存为预设</button>
             <button type="button" id="proBtn" class="btn btn-outline btn-sm"><span data-ic="sliders-horizontal"></span><span>专业调音台</span></button>
           </div>
         </div>
@@ -122,6 +128,91 @@
             <span>全部实时生效</span>
           </div>
           <div id="proGrid" class="pro-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RVC AI voice conversion -->
+    <section class="card-x" id="rvcCard">
+      <div class="p-4 sm:p-5">
+        <div class="flex items-center justify-between flex-wrap gap-2 mb-3">
+          <div class="flex items-center gap-2">
+            <span class="text-[14px] font-semibold">RVC AI 变声</span>
+            <span class="dot dot-muted" id="rvcStatusDot"></span>
+            <span class="text-[11.5px] text-muted-foreground" id="rvcStatusText">正在检测 RVC 运行环境…</span>
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" id="rvcPickRootBtn" class="btn btn-outline btn-xs">选择 RVC 目录</button>
+            <button type="button" id="rvcRefreshModelsBtn" class="btn btn-outline btn-xs">刷新模型</button>
+            <button type="button" id="rvcImportBtn" class="btn btn-outline btn-xs">导入模型</button>
+            <button type="button" id="rvcStopEngineBtn" class="btn btn-ghost btn-xs" title="停止后台 RVC 推理进程并释放显存">停止引擎</button>
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <div class="text-xs text-muted-foreground mb-1.5">RVC 模型</div>
+          <div class="select-wrap">
+            <select id="rvcModelSelect" class="input-x dev-select" aria-label="RVC模型选择"><option value="">自动检测模型中…</option></select>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div>
+            <div class="flex items-center justify-between text-[11.5px] mb-1.5">
+              <span class="text-muted-foreground" title="RVC 音高升降（半音），女声转男低音或微调厚度">RVC 音高（半音）</span>
+              <span class="pro-val-edit"><input type="number" inputmode="numeric" id="rvcPitchNum" class="pro-num-input" min="-12" max="12" step="1" aria-label="RVC音高数值"></span>
+            </div>
+            <div id="rvcPitchSlider"></div>
+          </div>
+          <div>
+            <div class="text-[11.5px] text-muted-foreground mb-1.5" title="音高提取算法：rmvpe 准确度最高，fcpe 轻快抗噪，pm 传统算法">音高算法（f0）</div>
+            <div class="select-wrap">
+              <select id="rvcF0Select" class="input-x dev-select" aria-label="音高算法">
+                <option value="rmvpe">rmvpe（最准推荐）</option>
+                <option value="fcpe">fcpe（轻快抗噪）</option>
+                <option value="pm">pm（传统自相关）</option>
+              </select>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </div>
+          </div>
+          <div>
+            <div class="flex items-center justify-between text-[11.5px] mb-1.5">
+              <span class="text-muted-foreground" title="共振峰偏移（半音）：负数共鸣更宽厚，正数更明亮；微调咬字与音色粗细">共振峰 / 咬字偏移</span>
+              <span class="pro-val-edit"><input type="number" inputmode="decimal" id="rvcFormantNum" class="pro-num-input" min="-6" max="6" step="0.5" aria-label="共振峰偏移数值"></span>
+            </div>
+            <div id="rvcFormantSlider"></div>
+          </div>
+          <div>
+            <div class="flex items-center justify-between text-[11.5px] mb-1.5">
+              <span class="text-muted-foreground" title="音色检索混合比例：越高越贴近目标声线但可能污染咬字；追求咬字清楚建议 0～15%">音色检索强度</span>
+              <span class="pro-val-edit"><input type="number" inputmode="numeric" id="rvcIndexNum" class="pro-num-input" min="0" max="100" step="1" aria-label="音色检索强度数值"><span class="pro-unit">%</span></span>
+            </div>
+            <div id="rvcIndexSlider"></div>
+          </div>
+          <div>
+            <div class="flex items-center justify-between text-[11.5px] mb-1.5">
+              <span class="text-muted-foreground" title="音量包络跟随输入人声的力度：适中（50%）让轻声字也能听清，100% 完全跟随麦克风原音量">音量包络跟随</span>
+              <span class="pro-val-edit"><input type="number" inputmode="numeric" id="rvcRmsNum" class="pro-num-input" min="0" max="100" step="1" aria-label="音量包络跟随数值"><span class="pro-unit">%</span></span>
+            </div>
+            <div id="rvcRmsSlider"></div>
+          </div>
+          <div>
+            <div class="text-[11.5px] text-muted-foreground mb-1.5" title="每块处理的音频长度：块越大咬字越稳但延迟略增，显卡越好越能选小块">延迟 / 精度档位</div>
+            <div class="select-wrap">
+              <select id="rvcBlockSelect" class="input-x dev-select" aria-label="RVC延迟精度档位">
+                <option value="0.15">0.15s · 低延迟优先</option>
+                <option value="0.2">0.20s · 均衡</option>
+                <option value="0.25">0.25s · 清晰优先（推荐）</option>
+                <option value="0.3">0.30s · 最高清晰度</option>
+              </select>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </div>
+          </div>
+        </div>
+
+        <div class="vc-hint" style="margin-top:14px;margin-bottom:0;">
+          <div id="rvcModeHint">开启上方「RVC 变声」即生效。只开 RVC 变声（关掉 DSP 变声）就是纯模型原声输出，不调任何 DSP 参数、最贴合模型本色。</div>
         </div>
       </div>
     </section>
@@ -167,7 +258,7 @@
             </div>
           </div>
           <div>
-            <div class="dev-label-row" title="耳返只在「变声算法」开启时播放变声后的声音；变声关闭时耳返完全静音">
+            <div class="dev-label-row" title="耳返在开启 DSP 变声或 RVC 变声时播放变声后的声音；开启仅变声时输出后，纯原声不会进入耳返">
               <span>耳返设备</span>
               <button type="button" id="earSwitch" class="switch-x" role="switch" aria-checked="false" aria-label="耳返开关"><span class="thumb-x"></span></button>
             </div>
@@ -175,7 +266,7 @@
               <select id="earSpkSelect" class="input-x dev-select" aria-label="耳返设备选择"><option value="">跟随系统</option></select>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
             </div>
-            <div class="mt-2.5 mb-1 flex items-center justify-between rounded-md px-2 py-1.5 border bg-muted/20 cursor-pointer select-none" id="earOnlyDspRow" title="开启：只在「变声算法」开启时耳返才出声；关闭：耳返跟随输出通路，变声关时也播放原声">
+            <div class="mt-2.5 mb-1 flex items-center justify-between rounded-md px-2 py-1.5 border bg-muted/20 cursor-pointer select-none" id="earOnlyDspRow" title="开启：只在开启 DSP 变声或 RVC 变声时耳返才出声；关闭：耳返跟随输出通路，变声全关时也播放原声">
               <span class="text-[11.5px] text-muted-foreground">仅变声时输出</span>
               <button type="button" id="earOnlyDspSwitch" class="switch-x" role="switch" aria-checked="true" aria-label="仅变声时输出"><span class="thumb-x"></span></button>
             </div>
@@ -294,8 +385,8 @@
   <div class="dialog-box" style="max-width:650px;max-height:88vh;overflow-y:auto;">
     <div class="flex items-center justify-between mb-3">
       <div>
-        <div class="text-[15px] font-semibold">新增预设</div>
-        <div class="text-[11px] text-muted-foreground mt-0.5">已载入当前调音参数，边调边听实时效果；确认后保存为预设并套用</div>
+        <div class="text-[15px] font-semibold" id="tunerDialogTitle">新增预设</div>
+        <div class="text-[11px] text-muted-foreground mt-0.5" id="tunerDialogDesc">已载入当前调音参数，边调边听实时效果；确认后保存为预设并套用</div>
       </div>
       <button type="button" id="closePresetTunerBtn" class="win-ctrl" title="取消并关闭"><span data-ic="x"></span></button>
     </div>
@@ -334,7 +425,8 @@
       <div id="tunerPitchSliderEl"></div>
     </div>
     <div id="tunerProGrid" class="pro-grid"></div>
-    <div class="flex justify-end gap-2 mt-4 pt-3 border-t">
+    <div class="flex justify-end items-center gap-2 mt-4 pt-3 border-t">
+      <button type="button" id="restoreTunerDefaultBtn" class="btn btn-outline btn-sm" style="display:none;margin-right:auto;">恢复默认参数</button>
       <button type="button" id="cancelTunerPresetBtn" class="btn btn-ghost btn-sm">取消</button>
       <button type="button" id="confirmTunerPresetBtn" class="btn btn-default btn-sm">保存预设</button>
     </div>

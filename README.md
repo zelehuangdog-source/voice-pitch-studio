@@ -1,6 +1,6 @@
 # 实时变调助手 (Voice Pitch Studio)
 
-面向 **Windows 11 (x64)** 的实时变声与专业调音桌面软件。界面采用现代扁平组件风格，内置 19 个预设音色、10 参数专业调音台、RNNoise 神经网络 AI 降噪和双路实时音量电平表。
+面向 **Windows 11 (x64)** 的实时变声与专业调音桌面软件。界面采用现代扁平组件风格，内置原声输出、吸氦气、如来佛祖、极恶贝利亚 4 个基础预设（支持自定义新增、管理与编辑）、10 参数专业调音台、RNNoise 神经网络 AI 降噪和双路实时音量电平表。
 
 ![界面截图](docs/screenshot-main.png)
 
@@ -47,7 +47,7 @@ src/
     index.html          界面结构
     styles.css          shadcn 风格主题变量与组件样式 + 桌面窗口适配样式
     app.js              业务逻辑、WSOLA 变调、RNNoise 降噪、Web Audio 效果链、设备路由与电平表
-    presets-data.js     19 个预设参数、Fluent 插画 SVG 与图标数据
+    presets-data.js     4 个内置基础预设参数、Fluent 插画 SVG 与图标数据
     rnnoise.js          内嵌 WASM 的 RNNoise 降噪库（Apache-2.0）
     tailwind.js         离线内嵌 Tailwind CSS 运行时
 build/                  应用图标（icon.png / icon.ico / tray.png）

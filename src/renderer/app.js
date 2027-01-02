@@ -41,6 +41,15 @@ const state = {
   inRecOn: true,
   outPlayOn: true,
   dspOn: false,
+  rvcOn: false,
+  rvcModelPath: '',
+  rvcPitch: -4,
+  rvcFormant: 0,
+  rvcF0Method: 'rmvpe',
+  rvcIndexRate: 0,
+  rvcBlockTime: 0.25,
+  rvcRmsMixRate: 0.5,
+  buddhaCleanV13B: false,
   aiDenoise: false,
   proOpen: false,
   alwaysOnTop: false,
@@ -53,6 +62,7 @@ const state = {
   earDeviceId: '',
   earVol: 70,
   customPresets: [],
+  builtinOverrides: {},
   hiddenBuiltinIds: [],
   presetTrash: [],
   presetManageMode: false,
@@ -74,9 +84,16 @@ const hadSavedState = (() => {
           return { id: p.id, cn: name, name, sub: typeof p.sub === 'string' ? p.sub : '', params: { ...BASE_PARAMS, ...p.params }, fxStyleId: typeof p.fxStyleId === 'string' ? p.fxStyleId : 'default', bg: typeof p.bg === 'string' ? p.bg : 'rgba(99,102,241,.12)', img: typeof p.img === 'string' && p.img.startsWith('data:image/') ? p.img : CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(p.hasCustomIcon), isCustom: true };
         });
       }
-      if (Array.isArray(s.hiddenBuiltinIds)) state.hiddenBuiltinIds = s.hiddenBuiltinIds.filter(id => typeof id === 'string');
+      if (s.builtinOverrides && typeof s.builtinOverrides === 'object') {
+        for (const [id, ov] of Object.entries(s.builtinOverrides)) {
+          if (PRESETS.some(p => p.id === id) && ov && typeof ov === 'object' && ov.params && typeof ov.params === 'object') {
+            state.builtinOverrides[id] = ov;
+          }
+        }
+      }
+      if (Array.isArray(s.hiddenBuiltinIds)) state.hiddenBuiltinIds = s.hiddenBuiltinIds.filter(id => typeof id === 'string' && PRESETS.some(p => p.id === id));
       if (Array.isArray(s.presetTrash)) {
-        state.presetTrash = s.presetTrash.filter(t => t && t.preset && typeof t.preset.id === 'string' && typeof t.deletedAt === 'number' && Date.now() - t.deletedAt < TRASH_TTL_MS);
+        state.presetTrash = s.presetTrash.filter(t => t && t.preset && typeof t.preset.id === 'string' && typeof t.deletedAt === 'number' && Date.now() - t.deletedAt < TRASH_TTL_MS && !(t.origin === 'builtin' && !PRESETS.some(p => p.id === t.preset.id)));
       }
       if (s.selectedPresetId && allPresets().some(p => p.id === s.selectedPresetId)) state.selectedPresetId = s.selectedPresetId;
       if (typeof s.fxStyleId === 'string') state.fxStyleId = s.fxStyleId; else state.fxStyleId = state.selectedPresetId || 'default';
@@ -85,7 +102,22 @@ const hadSavedState = (() => {
       if (typeof s.dspOn === 'boolean') state.dspOn = s.dspOn;
       else if (typeof s.voiceOn === 'boolean') state.dspOn = s.voiceOn;
       // 「原声输出」预设始终对应原声直通（变声算法关），兼容旧版误存 dspOn=true 的状态
-      if (state.selectedPresetId === 'p_origin') state.dspOn = false;
+      if (state.selectedPresetId === 'p_origin') { state.dspOn = false; state.rvcOn = false; }
+      if (typeof s.rvcOn === 'boolean') state.rvcOn = s.rvcOn;
+      if (typeof s.rvcModelPath === 'string') state.rvcModelPath = s.rvcModelPath;
+      if (typeof s.rvcPitch === 'number' && Number.isFinite(s.rvcPitch)) state.rvcPitch = Math.max(-12, Math.min(12, s.rvcPitch));
+      if (typeof s.rvcFormant === 'number' && Number.isFinite(s.rvcFormant)) state.rvcFormant = Math.max(-6, Math.min(6, s.rvcFormant));
+      if (['rmvpe', 'fcpe', 'pm'].includes(s.rvcF0Method)) state.rvcF0Method = s.rvcF0Method;
+      if (typeof s.rvcIndexRate === 'number' && Number.isFinite(s.rvcIndexRate)) state.rvcIndexRate = Math.max(0, Math.min(1, s.rvcIndexRate));
+      if (typeof s.rvcBlockTime === 'number' && [0.15, 0.2, 0.25, 0.3].includes(s.rvcBlockTime)) state.rvcBlockTime = s.rvcBlockTime;
+      if (typeof s.rvcRmsMixRate === 'number' && Number.isFinite(s.rvcRmsMixRate)) state.rvcRmsMixRate = Math.max(0, Math.min(1, s.rvcRmsMixRate));
+      if (typeof s.buddhaCleanV13B === 'boolean') state.buddhaCleanV13B = s.buddhaCleanV13B;
+      // v1.3.0 如来 DSP 提质：一次性替换旧版高混响/高延迟回声参数，让咬字清楚
+      if (!state.buddhaCleanV13B) {
+        const bp = PRESETS.find(x => x.id === 'v_buddha');
+        if (bp && state.selectedPresetId === 'v_buddha') state.params = { ...BASE_PARAMS, ...bp.params };
+        state.buddhaCleanV13B = true;
+      }
       if (typeof s.aiDenoise === 'boolean') state.aiDenoise = s.aiDenoise;
       if (typeof s.alwaysOnTop === 'boolean') state.alwaysOnTop = s.alwaysOnTop;
       if (typeof s.inDeviceId === 'string') state.inDeviceId = s.inDeviceId;
@@ -118,6 +150,15 @@ function saveState() {
       inRecOn: state.inRecOn,
       outPlayOn: state.outPlayOn,
       dspOn: state.dspOn,
+      rvcOn: state.rvcOn,
+      rvcModelPath: state.rvcModelPath,
+      rvcPitch: state.rvcPitch,
+      rvcFormant: state.rvcFormant,
+      rvcF0Method: state.rvcF0Method,
+      rvcIndexRate: state.rvcIndexRate,
+      rvcBlockTime: state.rvcBlockTime,
+      rvcRmsMixRate: state.rvcRmsMixRate,
+      buddhaCleanV13B: state.buddhaCleanV13B,
       aiDenoise: state.aiDenoise,
       alwaysOnTop: state.alwaysOnTop,
       inDeviceId: state.inDeviceId,
@@ -129,6 +170,7 @@ function saveState() {
       earDeviceId: state.earDeviceId,
       earVol: state.earVol,
       customPresets: state.customPresets.map(p => ({ id: p.id, cn: p.cn, sub: p.sub, params: p.params, fxStyleId: p.fxStyleId, bg: p.bg, img: p.img, hasCustomIcon: p.hasCustomIcon })),
+      builtinOverrides: state.builtinOverrides,
       hiddenBuiltinIds: state.hiddenBuiltinIds.slice(),
       presetTrash: state.presetTrash,
       hotkeyEnabled: state.hotkeyEnabled,
@@ -141,7 +183,8 @@ window.__vpsAudioSnapshot = () => ({
   audioState: audioCtx && audioCtx.state,
   outGainVal: outGain ? outGain.gain.value : null,
   earGainVal: earGain ? earGain.gain.value : null,
-  earBypassGainVal: earGainBypass ? earGainBypass.gain.value : null,
+  bypassGainValNow: bypassGain ? bypassGain.gain.value : null,
+  rvcOn: state.rvcOn,
   earSameAsMainOut: earSameAsMainOut,
   dspGainVal: dspOutGain ? dspOutGain.gain.value : null,
   bypassGainVal: bypassGain ? bypassGain.gain.value : null,
@@ -221,8 +264,8 @@ const FX_STYLE_DEFAULT = {
 };
 const FX_STYLE_PRESETS = {
   v_buddha: {
-    irAmp: 0.55, irAttack: 0.06, irPow: 2.4, revWetScale: 1.6, revPreDelay: 0.038, revLP: 3800,
-    delayTime: 0.32, delayWetScale: 0.95, delayFbBase: 0.32, delayFbScale: 0.5, delayFbMax: 0.62, delayHP: 130, delayLP: 1750,
+    irAmp: 0.4, irAttack: 0.07, irPow: 3.2, revWetScale: 0.85, revPreDelay: 0.06, revLP: 3200,
+    delayTime: 0.48, delayWetScale: 0.8, delayFbBase: 0.16, delayFbScale: 0.3, delayFbMax: 0.32, delayHP: 200, delayLP: 1700,
   },
   v_belial: {
     irAmp: 0.5, irAttack: 0.035, irPow: 2.9, revWetScale: 1.35, revPreDelay: 0.025, revLP: 3000,
@@ -367,7 +410,7 @@ let pitchNode = null, formant1 = null, formant2 = null, bassNode = null, growlNo
 let driveDryGain = null, preDriveGain = null, driveShaper = null, driveWetGain = null;
 let robotDry = null, robotWet = null, robotMod = null, fxBus = null, wetRevGain = null, dryGain = null, outSum = null, outGain = null, convolver = null, revPreDelay = null, revLP = null, delayHP = null, delayLP = null, raspNode = null;
 let delayNode = null, delayFb = null, delayWet = null, pullGuardGain = null, dspOutGain = null, bypassGain = null;
-let outStreamDest = null, outAudioEl = null, earStreamDest = null, earAudioEl = null, earGain = null, earGainDsp = null, earGainBypass = null;
+let outStreamDest = null, outAudioEl = null, earStreamDest = null, earAudioEl = null, earGain = null, micSourceGain = null, sourceBus = null, rvcOutGain = null, rvcWorkletNode = null, rvcWorkletLoaded = false;
 let earSameAsMainOut = false, defaultOutGroupId = '';
 let irCacheDecay = null, irCacheKey = '', irTimer = null, curRatio = 1.0;
 let rnState = null, rnInstance = null, rnLoadPromise = null, inR = 0, inW = 0, outR = 0, outW = 0, ringPrimed = false;
@@ -466,13 +509,16 @@ function initGraph() {
   outSum = audioCtx.createGain(); outSum.gain.value = 1;
   outGain = audioCtx.createGain(); outGain.gain.value = computeOutGain();
   earGain = audioCtx.createGain(); earGain.gain.value = computeEarGain();
-  earGainDsp = audioCtx.createGain(); earGainDsp.gain.value = 1;
-  earGainBypass = audioCtx.createGain(); earGainBypass.gain.value = computeEarBypassGain();
   dspOutGain = audioCtx.createGain(); dspOutGain.gain.value = state.dspOn ? 1 : 0;
   bypassGain = audioCtx.createGain(); bypassGain.gain.value = state.dspOn ? 0 : 1;
+  sourceBus = audioCtx.createGain(); sourceBus.gain.value = 1;
+  micSourceGain = audioCtx.createGain(); micSourceGain.gain.value = state.rvcOn ? 0 : 1;
+  rvcOutGain = audioCtx.createGain(); rvcOutGain.gain.value = state.rvcOn ? 1 : 0;
 
   micGainIn.connect(denoiseNode);
-  denoiseNode.connect(pitchNode);
+  denoiseNode.connect(micSourceGain); micSourceGain.connect(sourceBus);
+  rvcOutGain.connect(sourceBus);
+  sourceBus.connect(pitchNode);
   pitchNode.connect(formant1); formant1.connect(formant2); formant2.connect(bassNode); bassNode.connect(growlNode); growlNode.connect(raspNode); raspNode.connect(brightNode);
   brightNode.connect(driveDryGain); driveDryGain.connect(compNode);
   brightNode.connect(preDriveGain); preDriveGain.connect(driveShaper); driveShaper.connect(driveWetGain); driveWetGain.connect(compNode);
@@ -487,8 +533,8 @@ function initGraph() {
   delayLP.connect(delayWet); delayWet.connect(dspOutGain); delayWet.connect(revPreDelay);
   dspOutGain.connect(outSum);
 
-  // Clean bypass when 变声算法 is off (AI 降噪 still applies upstream in denoiseNode).
-  denoiseNode.connect(bypassGain); bypassGain.connect(outSum);
+  // Clean pass-through when DSP is off: carries original voice (or pure RVC output when RVC is on).
+  sourceBus.connect(bypassGain); bypassGain.connect(outSum);
 
   // Processed voice routes to the selected output device (default: system output) via <audio>.setSinkId.
   outSum.connect(outGain);
@@ -497,13 +543,9 @@ function initGraph() {
   outGain.connect(outStreamDest); outGain.connect(playAnalyser);
   outAudioEl = new Audio(); outAudioEl.autoplay = true; outAudioEl.srcObject = outStreamDest.stream;
 
-  // Ear monitor takes two physically separate taps:
-  //   dspOutGain  -> earGainDsp    (processed voice only; dspOutGain itself is 0 when dspOn is off)
-  //   bypassGain  -> earGainBypass (original bypass voice only; earGainBypass is 0 whenever earOnlyDsp is on)
-  // Both merge into earGain (ear switch + ear volume). Bypass can never enter ear when earOnlyDsp is enabled.
+  // Ear monitor taps final outSum; computeEarGain() mutes it completely whenever earOnlyDsp blocks original voice.
   earAnalyser = audioCtx.createAnalyser(); earAnalyser.fftSize = 1024;
-  dspOutGain.connect(earGainDsp); earGainDsp.connect(earGain);
-  bypassGain.connect(earGainBypass); earGainBypass.connect(earGain);
+  outSum.connect(earGain);
   earGain.connect(earAnalyser);
   earStreamDest = audioCtx.createMediaStreamDestination(); earGain.connect(earStreamDest);
   earAudioEl = new Audio(); earAudioEl.autoplay = true; earAudioEl.srcObject = earStreamDest.stream;
@@ -519,35 +561,27 @@ function initGraph() {
 function computeOutGain() {
   return state.outPlayOn ? state.outVol / 100 : 0;
 }
-/** 耳返主增益：耳返开关打开且未因与主输出同设备去重时，按耳返音量输出 */
+/** 是否处于变声状态：DSP 变声或 RVC 变声任一开启即为变声中 */
+function isVoiceChanging() { return state.dspOn || state.rvcOn; }
+/** 耳返主增益：开启「仅变声时输出」时，只有 DSP 变声或 RVC 变声开启才放行耳返 */
 function computeEarGain() {
   if (!state.earOn || earSameAsMainOut) return 0;
+  if (state.earOnlyDsp && !isVoiceChanging()) return 0;
   return state.earVol / 100;
-}
-/** 耳返原声支路增益：开启「仅变声时输出」时恒为 0，物理阻断原声进入耳返 */
-function computeEarBypassGain() {
-  return state.earOnlyDsp ? 0 : 1;
 }
 function applyOutputGains(force) {
   syncEarAndVolumeUi();
   if (!audioCtx || !outGain) return;
   const t = audioCtx.currentTime;
-  const outM = computeOutGain(), earM = computeEarGain(), earByM = computeEarBypassGain(), dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1;
-  if (force) {
-    outGain.gain.value = outM; earGain.gain.value = earM; earGainBypass.gain.value = earByM;
-    dspOutGain.gain.value = dspM; bypassGain.gain.value = bypM;
-  } else {
-    outGain.gain.setTargetAtTime(outM, t, 0.02);
-    earGain.gain.setTargetAtTime(earM, t, 0.02);
-    earGainBypass.gain.setTargetAtTime(earByM, t, 0.02);
-    dspOutGain.gain.setTargetAtTime(dspM, t, 0.02);
-    bypassGain.gain.setTargetAtTime(bypM, t, 0.02);
-  }
+  const outM = computeOutGain(), earM = computeEarGain(), dspM = state.dspOn ? 1 : 0, bypM = state.dspOn ? 0 : 1, micSrcM = state.rvcOn ? 0 : 1, rvcM = state.rvcOn ? 1 : 0;
+  const setG = (g, v) => { if (!g) return; if (force) g.gain.value = v; else g.gain.setTargetAtTime(v, t, 0.02); };
+  setG(outGain, outM); setG(earGain, earM); setG(dspOutGain, dspM); setG(bypassGain, bypM); setG(micSourceGain, micSrcM); setG(rvcOutGain, rvcM);
+  if (typeof syncRvcUi === 'function') syncRvcUi();
 }
 
 function applyParamsToAudio(force) {
   const p = state.params;
-  curRatio = Math.pow(2, p.pitch / 12);
+  curRatio = state.rvcOn ? 1.0 : Math.pow(2, p.pitch / 12); // RVC 开启时音高由 RVC 模型负责，DSP 不再二次变调
   window.__curRatio = curRatio;
   if (!audioCtx) return;
   const t = audioCtx.currentTime;
@@ -759,6 +793,374 @@ function initVolumeAndEarControls() {
   syncEarAndVolumeUi();
 }
 
+// ---------------- RVC AI streaming bridge & controls ----------------
+let rvcModelsCache = [];
+const rvcBridge = {
+  port: 0, blockSamples: 12000, sampleRate: 48000, starting: false,
+  sending: false, errCount: 0, avgMs: 100,
+  inRing: new Float32Array(48000 * 4), inR: 0, inW: 0, inCount: 0,
+  configTimer: null, configSeq: 0, deviceInfo: '', inferMsText: '', epoch: 0,
+};
+
+function rvcBuildOpts() {
+  const m = rvcModelsCache.find(x => x.pthPath === state.rvcModelPath);
+  return {
+    modelPath: state.rvcModelPath || (m ? m.pthPath : ''),
+    indexPath: m && state.rvcIndexRate > 0 ? (m.indexPath || '') : '',
+    pitch: state.rvcPitch,
+    formant: state.rvcFormant,
+    indexRate: state.rvcIndexRate,
+    f0Method: state.rvcF0Method,
+    blockTime: state.rvcBlockTime,
+    crossfadeTime: 0.04,
+    extraTime: 1.2,
+    rmsMixRate: state.rvcRmsMixRate,
+  };
+}
+
+function pickDefaultBuddhaModel(models) {
+  if (!models || !models.length) return null;
+  return models.find(m => m.fileName === 'rulai_master_buddha.pth')
+    || models.find(m => /rulai/i.test(m.fileName) && m.source === 'builtin')
+    || models.find(m => /rulai.*(master|clarity|final|60)/i.test(m.fileName))
+    || models.find(m => /rulai/i.test(m.fileName))
+    || null;
+}
+
+function ensureBuddhaRvcSelection() {
+  if (!rvcModelsCache.length) return;
+  if (!state.rvcModelPath || !rvcModelsCache.some(m => m.pthPath === state.rvcModelPath)) {
+    const bm = pickDefaultBuddhaModel(rvcModelsCache);
+    state.rvcModelPath = bm ? bm.pthPath : rvcModelsCache[0].pthPath;
+  }
+}
+
+async function ensureRvcWorkletNode() {
+  initGraph();
+  if (!rvcWorkletLoaded) {
+    await audioCtx.audioWorklet.addModule('rvc-worklet.js');
+    rvcWorkletLoaded = true;
+  }
+  if (!rvcWorkletNode) {
+    rvcWorkletNode = new AudioWorkletNode(audioCtx, 'rvc-bridge', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+    denoiseNode.connect(rvcWorkletNode);
+    rvcWorkletNode.connect(rvcOutGain);
+    rvcWorkletNode.port.onmessage = (e) => {
+      if (e.data && e.data.type === 'in') pushRvcInput(e.data.data);
+    };
+  }
+}
+
+/** 清空待处理输入并递增流代数号，使重置前发出的旧响应不再进入播放环 */
+function clearRvcInputBuffer() {
+  rvcBridge.inR = 0; rvcBridge.inW = 0; rvcBridge.inCount = 0;
+  rvcBridge.epoch++;
+}
+
+function pushRvcInput(arr) {
+  if (!state.rvcOn) return;
+  const ring = rvcBridge.inRing, N = ring.length;
+  for (let i = 0; i < arr.length; i++) {
+    if (rvcBridge.inCount >= N) {
+      rvcBridge.inR = (rvcBridge.inR + 1) % N;
+      rvcBridge.inCount--;
+    }
+    ring[rvcBridge.inW] = arr[i];
+    rvcBridge.inW = (rvcBridge.inW + 1) % N;
+    rvcBridge.inCount++;
+  }
+  pumpRvcInference();
+}
+
+async function pumpRvcInference() {
+  if (!state.rvcOn || !rvcBridge.port || rvcBridge.sending) return;
+  const bs = rvcBridge.blockSamples;
+  const ring = rvcBridge.inRing, N = ring.length;
+  // Bound backlog to at most 2 blocks by dropping whole oldest blocks: prevents unbounded latency drift.
+  while (rvcBridge.inCount > bs * 2) {
+    rvcBridge.inR = (rvcBridge.inR + bs) % N;
+    rvcBridge.inCount -= bs;
+  }
+  if (rvcBridge.inCount < bs) return;
+  rvcBridge.sending = true;
+  const chunk = new Float32Array(bs);
+  for (let i = 0; i < bs; i++) { chunk[i] = ring[rvcBridge.inR]; rvcBridge.inR = (rvcBridge.inR + 1) % N; }
+  rvcBridge.inCount -= bs;
+  const sendPort = rvcBridge.port, ep = rvcBridge.epoch;
+  try {
+    const resp = await fetch('http://127.0.0.1:' + sendPort + '/infer', { method: 'POST', body: chunk });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const ms = Number(resp.headers.get('X-Infer-Ms') || 0);
+    const ab = await resp.arrayBuffer();
+    if (state.rvcOn && sendPort === rvcBridge.port && ep === rvcBridge.epoch && rvcWorkletNode) {
+      const out = new Float32Array(ab);
+      rvcWorkletNode.port.postMessage({ type: 'out', data: out }, [out.buffer]);
+      if (ms > 0) {
+        rvcBridge.avgMs = rvcBridge.avgMs * 0.85 + ms * 0.15;
+        rvcBridge.inferMsText = Math.round(rvcBridge.avgMs) + 'ms';
+        const blockMs = bs / 48;
+        const blocks = rvcBridge.avgMs < blockMs * 0.75 ? 1 : Math.min(2, Math.ceil(rvcBridge.avgMs / blockMs));
+        rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: Math.round(bs * blocks) });
+      }
+      rvcBridge.errCount = 0;
+      if (typeof syncRvcUi === 'function') syncRvcUi();
+    }
+    rvcBridge.sending = false;
+    pumpRvcInference();
+  } catch (err) {
+    rvcBridge.sending = false;
+    rvcBridge.errCount++;
+    if (!state.rvcOn || sendPort !== rvcBridge.port) return;
+    if (rvcBridge.errCount >= 6) {
+      toast('RVC 推理中断', 'RVC 服务连接异常，已自动切回。请检查模型或 RVC 目录后重开 RVC 变声。');
+      setRvcOn(false);
+    } else {
+      clearRvcInputBuffer();
+      setTimeout(() => pumpRvcInference(), 100);
+    }
+  }
+}
+
+async function setRvcOn(on) {
+  on = Boolean(on);
+  if (!on) {
+    state.rvcOn = false;
+    if (rvcWorkletNode) rvcWorkletNode.port.postMessage({ type: 'reset' });
+    clearRvcInputBuffer();
+    saveState();
+    applyOutputGains();
+    applyParamsToAudio();
+    syncTopButtons();
+    syncRvcUi();
+    return true;
+  }
+  if (state.rvcOn && rvcBridge.port) return true;
+  if (rvcBridge.starting) return false;
+  if (!window.desktopAPI || !window.desktopAPI.rvcStart) {
+    toast('RVC 不可用', '当前环境不支持桌面端 RVC 推理服务');
+    return false;
+  }
+  rvcBridge.starting = true;
+  syncRvcUi();
+  try {
+    await refreshRvcEnvironment(false);
+    ensureBuddhaRvcSelection();
+    if (!state.rvcModelPath) throw new Error('没有找到可选的 .pth 模型');
+    await ensureRvcWorkletNode();
+    if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
+    syncRvcUi();
+    const res = await window.desktopAPI.rvcStart(rvcBuildOpts());
+    if (!res || !res.ok) throw new Error((res && res.error) || 'RVC 引擎启动失败');
+    rvcBridge.port = res.port;
+    rvcBridge.blockSamples = res.blockSamples || 12000;
+    rvcBridge.sampleRate = res.sampleRate || 48000;
+    rvcBridge.errCount = 0;
+    rvcBridge.avgMs = 0;
+    if (res.health) rvcBridge.deviceInfo = (res.health.cuda ? 'GPU ' : 'CPU ') + (res.health.device || '');
+    clearRvcInputBuffer();
+    rvcWorkletNode.port.postMessage({ type: 'reset' });
+    rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
+    state.rvcOn = true;
+    saveState();
+    applyOutputGains();
+    applyParamsToAudio();
+    syncTopButtons();
+    toast('RVC 变声已开启', state.dspOn ? '当前为 RVC + DSP 叠加模式（DSP 变调已跳过）' : '当前为纯 RVC 模型原声输出，最贴合模型本色');
+    return true;
+  } catch (err) {
+    state.rvcOn = false;
+    saveState();
+    applyOutputGains();
+    applyParamsToAudio();
+    syncTopButtons();
+    toast('RVC 开启失败', String(err && err.message || err).slice(0, 160));
+    return false;
+  } finally {
+    rvcBridge.starting = false;
+    syncRvcUi();
+  }
+}
+
+function scheduleRvcConfigSync(resetAudio) {
+  if (!state.rvcOn || !rvcBridge.port || !window.desktopAPI) return;
+  const seq = ++rvcBridge.configSeq;
+  clearTimeout(rvcBridge.configTimer);
+  rvcBridge.configTimer = setTimeout(async () => {
+    try {
+      const res = await window.desktopAPI.rvcConfigure(rvcBuildOpts());
+      if (seq !== rvcBridge.configSeq) return;
+      if (!res || !res.ok) {
+        toast('RVC 参数更新失败', (res && res.error ? String(res.error) : '').slice(0, 140));
+        return;
+      }
+      if (resetAudio) {
+        clearRvcInputBuffer();
+        if (rvcWorkletNode) {
+          rvcWorkletNode.port.postMessage({ type: 'reset' });
+          rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
+        }
+      }
+    } catch (e) {}
+  }, 160);
+}
+
+function syncRvcUi() {
+  const st = $('rvcStatusText'), dot = $('rvcStatusDot'), hint = $('rvcModeHint');
+  if (!st || !dot) return;
+  let color = 'hsl(var(--muted-foreground))';
+  if (rvcBridge.starting) {
+    st.textContent = '正在启动 RVC 引擎并加载模型（首次约 10～30 秒）…';
+    color = '#2563eb';
+  } else if (state.rvcOn) {
+    const devTxt = rvcBridge.deviceInfo ? ' · ' + rvcBridge.deviceInfo : '';
+    const msTxt = rvcBridge.inferMsText ? ' · 推理 ' + rvcBridge.inferMsText : '';
+    st.textContent = '运行中' + devTxt + msTxt;
+    color = '#16a34a';
+  } else if (window.__rvcEnvChecked && !window.__rvcEnvOk) {
+    st.textContent = '未找到 RVC 运行目录（点「选择 RVC 目录」指定 RVC20260718 文件夹）';
+    color = '#d97706';
+  } else if (window.__rvcEnvChecked) {
+    st.textContent = '运行环境已就绪，开启顶部「RVC 变声」即可使用';
+  } else {
+    st.textContent = '正在检测 RVC 运行环境…';
+  }
+  dot.style.background = color;
+  if (hint) {
+    if (state.rvcOn && state.dspOn) hint.textContent = '当前为 RVC + DSP 叠加：RVC 负责音色与音高，DSP 负责音色润色与殿音回音（已自动跳过 DSP 变调，避免声音变糊或双重变调）。';
+    else if (state.rvcOn) hint.textContent = '当前为纯 RVC 模型原声输出：完全绕过 DSP 参数，最贴合 RVC 模型本身音色。想加殿音回音可再开启顶部「DSP 变声」。';
+    else hint.textContent = '开启上方「RVC 变声」即生效。只开 RVC 变声（关掉 DSP 变声）就是纯模型原声输出，不调任何 DSP 参数、最贴合模型本色。';
+  }
+}
+
+function syncRvcControlsUi() {
+  ensureBuddhaRvcSelection();
+  const sel = $('rvcModelSelect');
+  if (sel) {
+    sel.innerHTML = '';
+    if (!rvcModelsCache.length) {
+      const opt = document.createElement('option'); opt.value = ''; opt.textContent = '暂无模型（可点「导入模型」选择 .pth）'; sel.appendChild(opt);
+    } else {
+      for (const m of rvcModelsCache) {
+        const opt = document.createElement('option');
+        opt.value = m.pthPath; opt.textContent = m.label + (m.source === 'builtin' ? '' : m.source === 'imported' ? '（导入）' : '');
+        sel.appendChild(opt);
+      }
+    }
+    sel.value = state.rvcModelPath || '';
+  }
+  if ($('rvcF0Select')) $('rvcF0Select').value = state.rvcF0Method;
+  if ($('rvcBlockSelect')) $('rvcBlockSelect').value = String(state.rvcBlockTime);
+  if (rvcSliders.pitch) rvcSliders.pitch.set(state.rvcPitch);
+  if (rvcSliders.formant) rvcSliders.formant.set(state.rvcFormant);
+  if (rvcSliders.index) rvcSliders.index.set(Math.round(state.rvcIndexRate * 100));
+  if (rvcSliders.rms) rvcSliders.rms.set(Math.round(state.rvcRmsMixRate * 100));
+  const pn = $('rvcPitchNum'); if (pn && document.activeElement !== pn) pn.value = String(Math.round(state.rvcPitch));
+  const fn = $('rvcFormantNum'); if (fn && document.activeElement !== fn) fn.value = String(state.rvcFormant);
+  const inum = $('rvcIndexNum'); if (inum && document.activeElement !== inum) inum.value = String(Math.round(state.rvcIndexRate * 100));
+  const rn = $('rvcRmsNum'); if (rn && document.activeElement !== rn) rn.value = String(Math.round(state.rvcRmsMixRate * 100));
+}
+
+const rvcSliders = { pitch: null, formant: null, index: null, rms: null };
+
+async function refreshRvcEnvironment(showError) {
+  if (!window.desktopAPI || !window.desktopAPI.rvcStatus) return null;
+  try {
+    const st = await window.desktopAPI.rvcStatus();
+    window.__rvcEnvChecked = true;
+    window.__rvcEnvOk = Boolean(st && st.rootValid);
+    rvcModelsCache = (st && st.models) || [];
+    syncRvcControlsUi();
+    syncRvcUi();
+    return st;
+  } catch (e) {
+    if (showError) toast('RVC 状态查询失败', String(e));
+    return null;
+  }
+}
+
+function setRvcParam(key, val) {
+  if (key === 'rvcPitch') state.rvcPitch = quantizeParam(val, -12, 12, 1);
+  else if (key === 'rvcFormant') state.rvcFormant = quantizeParam(val, -6, 6, 0.5);
+  else if (key === 'rvcIndexRate') state.rvcIndexRate = quantizeParam(val, 0, 100, 1) / 100;
+  else if (key === 'rvcRmsMixRate') state.rvcRmsMixRate = quantizeParam(val, 0, 100, 1) / 100;
+  saveState();
+  syncRvcControlsUi();
+  scheduleRvcConfigSync(false);
+}
+
+function initRvcControls() {
+  if (!$('rvcCard')) return;
+  rvcSliders.pitch = makeSlider($('rvcPitchSlider'), { min: -12, max: 12, step: 1, value: state.rvcPitch, bipolar: true, onChange: v => setRvcParam('rvcPitch', v) });
+  rvcSliders.formant = makeSlider($('rvcFormantSlider'), { min: -6, max: 6, step: 0.5, value: state.rvcFormant, bipolar: true, onChange: v => setRvcParam('rvcFormant', v) });
+  rvcSliders.index = makeSlider($('rvcIndexSlider'), { min: 0, max: 100, step: 1, value: state.rvcIndexRate * 100, bipolar: false, onChange: v => setRvcParam('rvcIndexRate', v) });
+  rvcSliders.rms = makeSlider($('rvcRmsSlider'), { min: 0, max: 100, step: 1, value: state.rvcRmsMixRate * 100, bipolar: false, onChange: v => setRvcParam('rvcRmsMixRate', v) });
+  bindNumberInput($('rvcPitchNum'), { min: -12, max: 12, step: 1, apply: v => setRvcParam('rvcPitch', v), get: () => state.rvcPitch, display: v => String(Math.round(v)) });
+  bindNumberInput($('rvcFormantNum'), { min: -6, max: 6, step: 0.5, apply: v => setRvcParam('rvcFormant', v), get: () => state.rvcFormant, display: v => String(v) });
+  bindNumberInput($('rvcIndexNum'), { min: 0, max: 100, step: 1, apply: v => setRvcParam('rvcIndexRate', v), get: () => state.rvcIndexRate * 100, display: v => String(Math.round(v)) });
+  bindNumberInput($('rvcRmsNum'), { min: 0, max: 100, step: 1, apply: v => setRvcParam('rvcRmsMixRate', v), get: () => state.rvcRmsMixRate * 100, display: v => String(Math.round(v)) });
+
+  $('rvcF0Select').addEventListener('change', () => {
+    const v = $('rvcF0Select').value;
+    if (['rmvpe', 'fcpe', 'pm'].includes(v)) state.rvcF0Method = v;
+    saveState();
+    scheduleRvcConfigSync(true);
+  });
+  $('rvcBlockSelect').addEventListener('change', async () => {
+    const v = Number($('rvcBlockSelect').value);
+    if ([0.15, 0.2, 0.25, 0.3].includes(v)) state.rvcBlockTime = v;
+    saveState();
+    if (state.rvcOn && rvcBridge.port && window.desktopAPI) {
+      const res = await window.desktopAPI.rvcConfigure(rvcBuildOpts());
+      if (res && res.ok && res.blockSamples) rvcBridge.blockSamples = res.blockSamples;
+      clearRvcInputBuffer();
+      if (rvcWorkletNode) {
+        rvcWorkletNode.port.postMessage({ type: 'reset' });
+        rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
+      }
+    } else {
+      scheduleRvcConfigSync(true);
+    }
+  });
+  $('rvcModelSelect').addEventListener('change', () => {
+    state.rvcModelPath = $('rvcModelSelect').value;
+    saveState();
+    if (state.rvcOn) scheduleRvcConfigSync(true);
+  });
+
+  $('rvcPickRootBtn').addEventListener('click', async () => {
+    if (!window.desktopAPI) return;
+    const r = await window.desktopAPI.rvcPickRoot();
+    if (r && r.error) { toast('RVC 目录无效', r.error); return; }
+    await refreshRvcEnvironment(true);
+    if (r && r.ok) toast('已设置 RVC 目录', r.rvcRoot);
+  });
+  $('rvcRefreshModelsBtn').addEventListener('click', async () => {
+    await refreshRvcEnvironment(true);
+    toast('模型列表已刷新', '共找到 ' + rvcModelsCache.length + ' 个可用 RVC 模型');
+  });
+  $('rvcImportBtn').addEventListener('click', async () => {
+    if (!window.desktopAPI) return;
+    const r = await window.desktopAPI.rvcImportModel();
+    if (r && r.error) { toast('导入模型失败', r.error); return; }
+    if (r && r.ok) {
+      await refreshRvcEnvironment(true);
+      if (r.modelPath) state.rvcModelPath = r.modelPath;
+      syncRvcControlsUi(); saveState();
+      if (state.rvcOn) scheduleRvcConfigSync(true);
+      toast('模型已导入', '已加入模型列表');
+    }
+  });
+  $('rvcStopEngineBtn').addEventListener('click', async () => {
+    if (state.rvcOn) await setRvcOn(false);
+    if (window.desktopAPI) await window.desktopAPI.rvcStop();
+    rvcBridge.port = 0; rvcBridge.inferMsText = '';
+    syncRvcUi();
+    toast('RVC 引擎已停止', '后台推理进程已退出，显存/内存已释放');
+  });
+  syncRvcControlsUi();
+  syncRvcUi();
+}
+
 // ---------------- Global hotkey for toggling 变声算法 ----------------
 let hotkeyRecording = false;
 
@@ -797,7 +1199,7 @@ function syncHotkeyUi() {
   $('hotkeyRecordBtn').textContent = hotkeyRecording ? '取消录制' : '修改按键';
   $('hotkeyHint').textContent = hotkeyRecording ? '请按下新的组合键（按 Esc 取消）…' : HOTKEY_HINT_DEFAULT;
   const dspItem = document.querySelector('[data-toggle-switch="dspSwitch"]');
-  if (dspItem) dspItem.title = '启动 / 关闭变声算法' + (state.hotkeyEnabled ? '（快捷键：' + formatAccelForDisplay(state.hotkeyAccel) + '）' : '');
+  if (dspItem) dspItem.title = '开启 / 关闭 DSP 变声' + (state.hotkeyEnabled ? '（快捷键：' + formatAccelForDisplay(state.hotkeyAccel) + '）' : '');
 }
 
 async function applyHotkeySetting() {
@@ -857,17 +1259,21 @@ function syncTopButtons() {
   $('inRecSwitch').setAttribute('aria-checked', state.inRecOn ? 'true' : 'false');
   $('outPlaySwitch').setAttribute('aria-checked', state.outPlayOn ? 'true' : 'false');
   $('dspSwitch').setAttribute('aria-checked', state.dspOn ? 'true' : 'false');
+  $('rvcSwitch').setAttribute('aria-checked', state.rvcOn ? 'true' : 'false');
   $('denoiseSwitch').setAttribute('aria-checked', state.aiDenoise ? 'true' : 'false');
   let connTxt = '变声运行中', ok = true;
   if (!state.inRecOn && !state.outPlayOn) { connTxt = '设备通路已关'; ok = false; }
   else if (!state.inRecOn) { connTxt = '输入录制已停'; ok = false; }
   else if (!state.outPlayOn) { connTxt = '输出播放已停'; ok = false; }
-  else if (!state.dspOn) { connTxt = '原声直通中'; ok = true; }
+  else if (state.dspOn && state.rvcOn) { connTxt = 'DSP + RVC 变声中'; ok = true; }
+  else if (state.rvcOn) { connTxt = 'RVC 变声运行中'; ok = true; }
+  else if (state.dspOn) { connTxt = 'DSP 变声运行中'; ok = true; }
+  else { connTxt = '原声直通中'; ok = true; }
   $('connText').textContent = connTxt;
   $('connDot').className = 'dot ' + (ok ? 'dot-ok' : 'dot-muted');
-  if (window.desktopAPI) window.desktopAPI.reportVoiceState(state.dspOn);
+  if (window.desktopAPI) window.desktopAPI.reportVoiceState(isVoiceChanging());
   const dspItem = document.querySelector('[data-toggle-switch="dspSwitch"]');
-  if (dspItem) dspItem.title = '启动 / 关闭变声算法' + (state.hotkeyEnabled ? '（快捷键：' + formatAccelForDisplay(state.hotkeyAccel) + '）' : '');
+  if (dspItem) dspItem.title = '开启 / 关闭 DSP 变声' + (state.hotkeyEnabled ? '（快捷键：' + formatAccelForDisplay(state.hotkeyAccel) + '）' : '');
 }
 
 async function setInRecOn(on) {
@@ -927,9 +1333,20 @@ async function toggleDenoise() {
 const switchActions = {
   inRecSwitch: () => setInRecOn(!state.inRecOn),
   outPlaySwitch: () => setOutPlayOn(!state.outPlayOn),
-  dspSwitch: () => setDspOn(!state.dspOn),
+  dspSwitch: () => { setDspOn(!state.dspOn); },
+  rvcSwitch: () => { setRvcOn(!state.rvcOn); },
   denoiseSwitch: () => toggleDenoise(),
 };
+
+function toggleAnyVoice() {
+  if (isVoiceChanging()) {
+    setDspOn(false);
+    if (state.rvcOn) setRvcOn(false);
+    return false;
+  }
+  setDspOn(true);
+  return true;
+}
 document.querySelectorAll('.sw-item[data-toggle-switch]').forEach(item => {
   item.addEventListener('click', e => {
     e.preventDefault();
@@ -967,7 +1384,18 @@ function fmtParamNum(k, v) {
   if (k === 'formant' || k === 'bass' || k === 'growl' || k === 'bright') return String(Math.round(v * 10) / 10);
   return String(Math.round(v));
 }
-function visibleBuiltinPresets() { return PRESETS.filter(p => !state.hiddenBuiltinIds.includes(p.id)); }
+/** 把用户在管理模式保存的内置预设参数覆盖合并到内置预设定义上 */
+function applyBuiltinOverride(p) {
+  const ov = state.builtinOverrides && state.builtinOverrides[p.id];
+  if (!ov || typeof ov !== 'object') return { ...p, params: { ...BASE_PARAMS, ...p.params } };
+  const out = { ...p, params: { ...BASE_PARAMS, ...p.params, ...(ov.params || {}) } };
+  if (typeof ov.cn === 'string' && ov.cn.trim()) out.cn = ov.cn;
+  if (typeof ov.sub === 'string') out.sub = ov.sub;
+  if (typeof ov.img === 'string' && ov.img.startsWith('data:image/')) { out.img = ov.img; out.hasCustomIcon = true; out.bg = ov.bg || 'rgba(99,102,241,.12)'; }
+  else if (ov.hasCustomIcon === false) out.hasCustomIcon = false;
+  return out;
+}
+function visibleBuiltinPresets() { return PRESETS.filter(p => !state.hiddenBuiltinIds.includes(p.id)).map(applyBuiltinOverride); }
 function allPresets() { return visibleBuiltinPresets().concat(state.customPresets); }
 function findPreset(id) { return allPresets().find(x => x.id === id); }
 
@@ -988,7 +1416,7 @@ function buildPresetsView() {
   g.classList.toggle('manage-mode', state.presetManageMode);
   $('presetCountText').textContent = '内置 ' + builtins.length + ' 个' + (state.customPresets.length ? ' · 自定义 ' + state.customPresets.length + ' 个' : '');
   $('presetGridHint').textContent = state.presetManageMode
-    ? '管理模式：点右上角红色「-」删除预设（可在最近删除找回），点「新增」调音创建'
+    ? '管理模式：点卡片或「编辑」修改参数与图标，点红色「-」删除（可在最近删除找回）'
     : '点击卡片立即应用；所选参数会自动同步到「调音台」';
   $('manageModeBtn').textContent = state.presetManageMode ? '完成' : '管理';
   $('manageModeBtn').className = state.presetManageMode ? 'btn btn-default btn-xs' : 'btn btn-outline btn-xs';
@@ -1001,13 +1429,17 @@ function buildPresetsView() {
     card.className = 'v-card' + (state.mode === 'preset' && state.selectedPresetId === p.id ? ' sel' : '');
     card.dataset.vid = p.id;
     const sub = p.isCustom ? presetSummary(p.params) : (p.sub || '');
-    card.innerHTML = `<span class="v-check">${icon('check')}</span><button type="button" class="v-del-btn" data-del-preset="${p.id}" title="删除预设（30天内可恢复）">${MINUS_SVG}</button><div class="v-icon-box" style="background:${p.bg};"><img class="${p.hasCustomIcon ? 'v-icon custom-photo' : 'v-icon'}" src="${p.img}" alt="${escapeHtml(p.cn)}"></div><div class="v-name">${escapeHtml(p.cn)}</div><div class="v-sub">${escapeHtml(sub)}</div>`;
+    card.innerHTML = `<span class="v-check">${icon('check')}</span><button type="button" class="v-edit-btn" data-edit-preset="${p.id}" title="修改该预设的参数、名称与图标">编辑</button><button type="button" class="v-del-btn" data-del-preset="${p.id}" title="删除预设（30天内可恢复）">${MINUS_SVG}</button><div class="v-icon-box" style="background:${p.bg};"><img class="${p.hasCustomIcon ? 'v-icon custom-photo' : 'v-icon'}" src="${p.img}" alt="${escapeHtml(p.cn)}"></div><div class="v-name">${escapeHtml(p.cn)}</div><div class="v-sub">${escapeHtml(sub)}</div>`;
     card.querySelector('.v-del-btn').addEventListener('click', e => {
       e.stopPropagation();
       deletePresetById(p.id);
     });
+    card.querySelector('.v-edit-btn').addEventListener('click', e => {
+      e.stopPropagation();
+      openTunerPresetDialog(p.id);
+    });
     card.addEventListener('click', () => {
-      if (state.presetManageMode) return;
+      if (state.presetManageMode) { openTunerPresetDialog(p.id); return; }
       selectPreset(p.id, true);
     });
     return card;
@@ -1020,8 +1452,8 @@ function buildPresetsView() {
     addCard.type = 'button';
     addCard.id = 'addPresetCardBtn';
     addCard.className = 'v-card v-add-card';
-    addCard.innerHTML = '<div style="font-size:28px;font-weight:300;line-height:1;margin-bottom:7px;">+</div><div class="v-name" style="color:hsl(var(--brand));">新增预设</div><div class="v-sub">调音台弹窗中调音保存</div>';
-    addCard.addEventListener('click', openTunerPresetDialog);
+    addCard.innerHTML = '<div style="font-size:28px;font-weight:300;line-height:1;margin-bottom:7px;">+</div><div class="v-name" style="color:hsl(var(--brand));">新增预设</div><div class="v-sub">调音保存为新预设</div>';
+    addCard.addEventListener('click', () => openTunerPresetDialog());
     g.appendChild(addCard);
   }
 }
@@ -1054,7 +1486,7 @@ function saveCustomPreset(rawName, iconOpt) {
 function pruneExpiredTrash() {
   if (!Array.isArray(state.presetTrash)) { state.presetTrash = []; return; }
   const cutoff = Date.now() - TRASH_TTL_MS;
-  state.presetTrash = state.presetTrash.filter(t => t && t.preset && typeof t.deletedAt === 'number' && t.deletedAt >= cutoff);
+  state.presetTrash = state.presetTrash.filter(t => t && t.preset && typeof t.deletedAt === 'number' && t.deletedAt >= cutoff && !(t.origin === 'builtin' && !PRESETS.some(p => p.id === t.preset.id)));
 }
 
 function deletePresetById(id) {
@@ -1070,7 +1502,7 @@ function deletePresetById(id) {
     state.customPresets.splice(ci, 1);
   } else {
     origin = 'builtin';
-    src = bi;
+    src = applyBuiltinOverride(bi);
     state.hiddenBuiltinIds.push(id);
   }
   state.presetTrash.push({
@@ -1138,7 +1570,9 @@ function openTrashDialog() { renderTrashDialog(); $('trashDialog').classList.rem
 function closeTrashDialog() { $('trashDialog').classList.add('hidden-x'); }
 
 $('manageModeBtn').addEventListener('click', () => setManageMode(!state.presetManageMode));
-$('manageAddBtn').addEventListener('click', openTunerPresetDialog);
+$('manageAddBtn').addEventListener('click', () => openTunerPresetDialog());
+$('consoleSavePresetBtn').addEventListener('click', () => openTunerPresetDialog());
+$('restoreTunerDefaultBtn').addEventListener('click', restoreTunerBuiltinDefault);
 $('recentDeletedBtn').addEventListener('click', openTrashDialog);
 $('closeTrashBtn').addEventListener('click', closeTrashDialog);
 $('doneTrashBtn').addEventListener('click', closeTrashDialog);
@@ -1150,6 +1584,7 @@ $('trashList').addEventListener('click', e => {
 
 // ---------------- 新增预设弹窗（内置调音台） ----------------
 let tunerSnap = null, tunerPitchSlider = null;
+let tunerEditId = null, tunerHasCustomIcon = false;
 let tunerCustomImg = null, tunerDefaultImg = CUSTOM_PRESET_IMG, tunerDefaultBg = 'rgba(99,102,241,.12)';
 const tunerProSliders = {};
 function isTunerOpen() {
@@ -1196,7 +1631,7 @@ function initTunerControls() {
     else if (e.key === 'Escape') { e.preventDefault(); closeTunerPresetDialog(true); }
   });
   $('uploadTunerIconBtn').addEventListener('click', () => $('tunerIconFileInput').click());
-  $('clearTunerIconBtn').addEventListener('click', () => { tunerCustomImg = null; syncTunerIconPreview(); });
+  $('clearTunerIconBtn').addEventListener('click', () => { tunerCustomImg = null; tunerHasCustomIcon = false; syncTunerIconPreview(); });
   $('tunerIconFileInput').addEventListener('change', e => { handleTunerIconFile(e.target.files && e.target.files[0]); });
   syncTunerIconPreview();
 }
@@ -1232,6 +1667,7 @@ function handleTunerIconFile(file) {
           const side = Math.min(w, h);
           ctx.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, size, size);
           tunerCustomImg = canvas.toDataURL('image/png');
+          tunerHasCustomIcon = true;
           syncTunerIconPreview();
           toast('已设置预设图标', '已自动裁方压缩为 64×64');
           resolve(true);
@@ -1259,14 +1695,39 @@ function syncTunerSliders() {
   PRO_FIELDS.forEach(f => { const el = $('t_pv_' + f.k); if (el && document.activeElement !== el) el.value = fmtParamNum(f.k, state.params[f.k]); });
 }
 
-function openTunerPresetDialog() {
-  tunerSnap = { params: { ...state.params }, fxStyleId: state.fxStyleId, selectedPresetId: state.selectedPresetId };
-  const curP = findPreset(state.selectedPresetId);
-  tunerDefaultImg = (curP && curP.img) || CUSTOM_PRESET_IMG;
-  tunerDefaultBg = (curP && curP.bg) || 'rgba(99,102,241,.12)';
-  tunerCustomImg = null;
+/** 打开调音弹窗：editId 为空时新建预设；传入已有预设 ID 时进入编辑模式并实时预览修改 */
+function openTunerPresetDialog(editId) {
+  const targetId = typeof editId === 'string' ? editId : null;
+  tunerSnap = { params: { ...state.params }, fxStyleId: state.fxStyleId, selectedPresetId: state.selectedPresetId, dspOn: state.dspOn };
+  const editP = targetId ? findPreset(targetId) : null;
+  tunerEditId = editP ? editP.id : null;
   $('tunerIconFileInput').value = '';
-  $('tunerPresetNameInput').value = uniquePresetName('我的预设 ' + (state.customPresets.length + 1));
+  if (editP) {
+    state.params = { ...BASE_PARAMS, ...editP.params };
+    state.fxStyleId = editP.isCustom ? (editP.fxStyleId || 'default') : editP.id;
+    const baseIcon = editP.hasCustomIcon ? CUSTOM_PRESET_IMG : (editP.img || CUSTOM_PRESET_IMG);
+    tunerDefaultImg = baseIcon;
+    tunerDefaultBg = editP.hasCustomIcon ? 'rgba(99,102,241,.12)' : (editP.bg || 'rgba(99,102,241,.12)');
+    tunerCustomImg = editP.hasCustomIcon ? editP.img : null;
+    tunerHasCustomIcon = Boolean(editP.hasCustomIcon);
+    $('tunerPresetNameInput').value = editP.cn;
+    $('tunerDialogTitle').textContent = '编辑预设';
+    $('tunerDialogDesc').textContent = editP.isCustom ? '修改后点「保存修改」直接更新该预设；取消则还原到修改前' : '保存后覆盖此内置预设的参数与名称（可随时点左下角「恢复默认参数」还原）';
+    $('confirmTunerPresetBtn').textContent = '保存修改';
+    $('restoreTunerDefaultBtn').style.display = editP.isCustom ? 'none' : '';
+    applyParamsToAudio(); syncParamsToAllSliders(); updateParamLabels(); refreshPresetSelection(); updateSyncTag();
+  } else {
+    const curP = findPreset(state.selectedPresetId);
+    tunerDefaultImg = (curP && curP.img) || CUSTOM_PRESET_IMG;
+    tunerDefaultBg = (curP && curP.bg) || 'rgba(99,102,241,.12)';
+    tunerCustomImg = null;
+    tunerHasCustomIcon = false;
+    $('tunerPresetNameInput').value = uniquePresetName('我的预设 ' + (state.customPresets.length + 1));
+    $('tunerDialogTitle').textContent = '新增预设';
+    $('tunerDialogDesc').textContent = '已载入当前调音参数，边调边听实时效果；确认后保存为预设并套用';
+    $('confirmTunerPresetBtn').textContent = '保存预设';
+    $('restoreTunerDefaultBtn').style.display = 'none';
+  }
   $('presetTunerDialog').classList.remove('hidden-x');
   syncTunerIconPreview();
   syncTunerSliders();
@@ -1278,19 +1739,64 @@ function closeTunerPresetDialog(restore) {
     state.params = { ...tunerSnap.params };
     state.fxStyleId = tunerSnap.fxStyleId;
     state.selectedPresetId = tunerSnap.selectedPresetId;
-    applyParamsToAudio(); syncParamsToAllSliders(); updateParamLabels(); refreshPresetSelection(); updateSyncTag(); saveState();
+    if (typeof tunerSnap.dspOn === 'boolean') state.dspOn = tunerSnap.dspOn;
+    applyParamsToAudio(); applyOutputGains(true); syncTopButtons(); syncParamsToAllSliders(); updateParamLabels(); refreshPresetSelection(); updateSyncTag(); saveState();
   }
   tunerSnap = null;
+  tunerEditId = null;
   $('presetTunerDialog').classList.add('hidden-x');
 }
 
 function confirmTunerPresetDialog() {
-  const p = saveCustomPreset($('tunerPresetNameInput').value, { img: tunerCustomImg || tunerDefaultImg, bg: tunerCustomImg ? 'rgba(99,102,241,.12)' : tunerDefaultBg, hasCustomIcon: Boolean(tunerCustomImg) });
+  const iconOpt = { img: tunerCustomImg || tunerDefaultImg, bg: tunerCustomImg ? 'rgba(99,102,241,.12)' : tunerDefaultBg, hasCustomIcon: tunerHasCustomIcon };
+  if (!tunerEditId) {
+    const p = saveCustomPreset($('tunerPresetNameInput').value, iconOpt);
+    tunerSnap = null;
+    $('presetTunerDialog').classList.add('hidden-x');
+    state.presetManageMode = false;
+    buildPresetsView(); refreshPresetSelection(); updateSyncTag();
+    toast('已保存新预设', p.cn);
+    return;
+  }
+  const params = { ...state.params };
+  const ci = state.customPresets.findIndex(x => x.id === tunerEditId);
+  const bi = ci < 0 ? PRESETS.find(x => x.id === tunerEditId) : null;
+  if (ci >= 0) {
+    const p = state.customPresets[ci];
+    const name = uniquePresetName($('tunerPresetNameInput').value, p.id);
+    Object.assign(p, { cn: name, name, sub: presetSummary(params), params, fxStyleId: state.fxStyleId || p.fxStyleId || 'default', img: iconOpt.img, bg: iconOpt.bg, hasCustomIcon: iconOpt.hasCustomIcon });
+    state.selectedPresetId = p.id;
+    toast('已保存预设修改', name);
+  } else if (bi) {
+    const name = String($('tunerPresetNameInput').value || '').trim().slice(0, 20) || bi.cn;
+    state.builtinOverrides[bi.id] = { cn: name, sub: presetSummary(params), params, img: iconOpt.img, bg: iconOpt.bg, hasCustomIcon: iconOpt.hasCustomIcon };
+    state.fxStyleId = bi.id;
+    state.selectedPresetId = bi.id;
+    toast('已更新预设设置', name);
+  }
   tunerSnap = null;
+  tunerEditId = null;
   $('presetTunerDialog').classList.add('hidden-x');
   state.presetManageMode = false;
-  buildPresetsView(); refreshPresetSelection(); updateSyncTag();
-  toast('已保存新预设', p.cn);
+  applyParamsToAudio(true); syncParamsToAllSliders();
+  buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
+}
+
+/** 编辑内置预设时一键清除其自定义覆盖，恢复出厂参数 */
+function restoreTunerBuiltinDefault() {
+  if (!tunerEditId || !state.builtinOverrides[tunerEditId]) return;
+  const def = PRESETS.find(x => x.id === tunerEditId);
+  if (!def) return;
+  delete state.builtinOverrides[tunerEditId];
+  state.params = { ...BASE_PARAMS, ...def.params };
+  state.fxStyleId = def.id;
+  state.selectedPresetId = def.id;
+  tunerSnap = null;
+  tunerEditId = null;
+  $('presetTunerDialog').classList.add('hidden-x');
+  applyParamsToAudio(true); syncParamsToAllSliders(); updateParamLabels();
+  buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
+  toast('已恢复默认参数', def.cn);
 }
 
 function refreshPresetSelection() {
@@ -1304,8 +1810,28 @@ function selectPreset(id, fromClick) {
   state.params = { ...BASE_PARAMS, ...p.params };
   state.selectedPresetId = id;
   state.fxStyleId = p.isCustom ? (p.fxStyleId || 'default') : id;
-  // 「原声输出」预设等同于关闭变声算法：走干净原声直通，并让「仅变声时输出」的耳返静音
-  state.dspOn = id !== 'p_origin';
+  // 「原声输出」预设同时关闭 DSP 与 RVC 变声；RVC 开启时切换其它预设不强行叠加 DSP，避免双重处理
+  if (id === 'p_origin') {
+    state.dspOn = false;
+    if (state.rvcOn) setRvcOn(false); else state.rvcOn = false;
+  } else if (!state.rvcOn) {
+    state.dspOn = true;
+  }
+  if (id === 'v_buddha') {
+    // 新版如来默认直接走 RVC 音色 + 殿音 DSP 回音叠加：点击卡片即拉起内置自研模型，RVC 不可用时回落纯 DSP 并提示
+    state.rvcPitch = -4; state.rvcFormant = 0; state.rvcIndexRate = 0; state.rvcF0Method = 'rmvpe'; state.rvcBlockTime = 0.25; state.rvcRmsMixRate = 0.5;
+    const bm = pickDefaultBuddhaModel(rvcModelsCache);
+    if (bm) state.rvcModelPath = bm.pthPath;
+    state.dspOn = true;
+    if (fromClick) {
+      setRvcOn(true).then(ok => {
+        if (!ok) toast('已先按纯 DSP 如来输出', 'RVC 引擎未启动成功：可在下方卡片点「选择 RVC 目录」指定环境后再开启 RVC 开关');
+      });
+    } else if (state.rvcOn) {
+      scheduleRvcConfigSync(true);
+    }
+    if (typeof syncRvcControlsUi === 'function') syncRvcControlsUi();
+  }
   syncParamsToAllSliders();
   applyParamsToAudio(); syncTopButtons(); refreshPresetSelection(); updateSyncTag(); saveState();
   syncEngineRunning();
@@ -1409,7 +1935,7 @@ function vuLoop() {
   if (!rawAnalyser || !playAnalyser) { vuRaf = null; return; }
   const buf = new Float32Array(rawAnalyser.fftSize);
   const inOff = !state.inRecOn || !micStream, outOff = !state.outPlayOn || !state.inRecOn || !micStream;
-  const earOff = !state.earOn || earSameAsMainOut || (state.earOnlyDsp && !state.dspOn) || inOff;
+  const earOff = !state.earOn || earSameAsMainOut || (state.earOnlyDsp && !isVoiceChanging()) || inOff;
   const inDb = inOff ? -60 : meterDb(rawAnalyser, buf), outDb = outOff ? -60 : meterDb(playAnalyser, buf);
   const earDb = earOff || !earAnalyser ? -60 : meterDb(earAnalyser, buf);
   const inT = inOff ? 0 : ((inDb + 60) / 60) * 24, outT = outOff ? 0 : ((outDb + 60) / 60) * 24, earT = earOff ? 0 : ((earDb + 60) / 60) * 24;
@@ -1444,7 +1970,7 @@ function vuLoop() {
       outSt.textContent = state.inRecOn ? '无输入信号（麦克风未连接）' : '输入录制已关闭（无声音输出）'; outSt.style.color = mutedCol;
     } else {
       $('outVuDb').textContent = (outDb <= -59 ? '--' : Math.round(outDb)) + ' dB';
-      if (outDb > -45) { outSt.textContent = state.dspOn ? '正在向输出设备播放变声' : '正在向输出设备播放原声'; outSt.style.color = '#16a34a'; }
+      if (outDb > -45) { outSt.textContent = isVoiceChanging() ? '正在向输出设备播放变声' : '正在向输出设备播放原声'; outSt.style.color = '#16a34a'; }
       else { outSt.textContent = '当前输出安静'; outSt.style.color = mutedCol; }
     }
 
@@ -1453,15 +1979,15 @@ function vuLoop() {
       $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返已关闭'; earSt.style.color = mutedCol;
     } else if (earSameAsMainOut) {
       $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返与主输出同设备（已由主输出播放，耳返去重）；单独选耳机可测耳返'; earSt.style.color = '#d97706';
-    } else if (state.earOnlyDsp && !state.dspOn) {
+    } else if (state.earOnlyDsp && !isVoiceChanging()) {
       $('earVuDb').textContent = '-- dB'; earSt.textContent = '耳返已静音（仅变声时输出，当前变声关闭）'; earSt.style.color = mutedCol;
     } else if (inOff) {
       $('earVuDb').textContent = '-- dB'; earSt.textContent = '无输入信号（输入录制或麦克风未开启）'; earSt.style.color = mutedCol;
     } else {
       $('earVuDb').textContent = (earDb <= -59 ? '--' : Math.round(earDb)) + ' dB';
-      const label = state.dspOn ? '正在向耳返设备播放变声' : '耳返正在播放原声（未限变声）';
-      earSt.textContent = earDb > -45 ? label : (state.dspOn ? '耳返当前安静' : label);
-      earSt.style.color = (earDb > -45 || !state.dspOn) ? '#16a34a' : mutedCol;
+      const label = isVoiceChanging() ? '正在向耳返设备播放变声' : '耳返正在播放原声（未限变声）';
+      earSt.textContent = earDb > -45 ? label : (isVoiceChanging() ? '耳返当前安静' : label);
+      earSt.style.color = (earDb > -45 || !isVoiceChanging()) ? '#16a34a' : mutedCol;
     }
   }
   vuRaf = requestAnimationFrame(vuLoop);
@@ -1714,10 +2240,10 @@ if (window.desktopAPI) {
   window.desktopAPI.onWindowState(s => {
     if ($('winMaxBtn')) $('winMaxBtn').title = s.isMaximized ? '还原窗口' : '最大化';
   });
-  window.desktopAPI.onTrayToggleVoice(() => { setDspOn(!state.dspOn); });
+  window.desktopAPI.onTrayToggleVoice(() => { toggleAnyVoice(); });
   window.desktopAPI.onHotkeyToggleVoice(() => {
-    setDspOn(!state.dspOn);
-    toast(state.dspOn ? '变声已开启' : '变声已关闭（原声直通）', state.hotkeyEnabled ? '快捷键 ' + formatAccelForDisplay(state.hotkeyAccel) : '');
+    const nowOn = toggleAnyVoice();
+    toast(nowOn ? '变声已开启（DSP）' : '变声已关闭（原声直通）', state.hotkeyEnabled ? '快捷键 ' + formatAccelForDisplay(state.hotkeyAccel) : '');
   });
 }
 
@@ -1844,7 +2370,7 @@ window.__appSmokeTest = async function () {
     out.earDefaultOff = state.earOn === false && state.earOnlyDsp === true;
     out.earSegCount = document.querySelectorAll('#earVuBars .vu-seg').length;
     out.hasVolSliders = Boolean($('outVolSlider') && $('earVolSlider'));
-    out.hasSplitSwitches = !document.getElementById('mainSwitch') && Boolean($('inRecSwitch') && $('outPlaySwitch') && $('dspSwitch'));
+    out.hasSplitSwitches = !document.getElementById('mainSwitch') && Boolean($('inRecSwitch') && $('outPlaySwitch') && $('dspSwitch') && $('rvcSwitch') && $('rvcModelSelect') && $('rvcF0Select'));
     out.splitLabels = ['inRecSwitch', 'outPlaySwitch', 'dspSwitch'].map(id => $(id).getAttribute('aria-label')).join('/');
     out.lightThemeDefault = !document.documentElement.classList.contains('dark') && getComputedStyle(document.documentElement).backgroundColor === 'rgb(255, 255, 255)';
     out.inSegCount = document.querySelectorAll('#inVuBars .vu-seg').length;
@@ -1871,17 +2397,17 @@ window.__appSmokeTest = async function () {
     out.heliumOk = Boolean(helium) && helium.params.pitch === 8 && helium.params.formant === 5 && helium.params.bass === -3 && helium.params.bright === 5 && !helium.params.reverb && !helium.params.delay && Math.abs(out.fPlus8 - 349.23) / 349.23 < 0.02;
 
     // Ear monitor branch gating + main volume math test (restores state afterwards).
-    const savedGate = { earOn: state.earOn, earOnlyDsp: state.earOnlyDsp, dspOn: state.dspOn, earVol: state.earVol, outPlayOn: state.outPlayOn, outVol: state.outVol, earSameAsMainOut: earSameAsMainOut };
-    earSameAsMainOut = false; state.earOn = true; state.earVol = 50;
-    state.earOnlyDsp = true; state.dspOn = false;
-    const bypassBlockedWhenOnlyDsp = computeEarBypassGain() === 0;
-    state.dspOn = true;
-    const bypassStillBlockedWhenDspOn = computeEarBypassGain() === 0;
-    state.earOnlyDsp = false; state.dspOn = false;
-    const bypassAllowedWhenUnrestricted = computeEarBypassGain() === 1;
-    const earMasterWhenOn = computeEarGain() === 0.5;
-    state.earOnlyDsp = true;
-    earSameAsMainOut = true;
+    const savedGate = { earOn: state.earOn, earOnlyDsp: state.earOnlyDsp, dspOn: state.dspOn, rvcOn: state.rvcOn, earVol: state.earVol, outPlayOn: state.outPlayOn, outVol: state.outVol, earSameAsMainOut: earSameAsMainOut };
+    earSameAsMainOut = false; state.earOn = true; state.earVol = 50; state.earOnlyDsp = true;
+    state.dspOn = false; state.rvcOn = false;
+    const origBlocked = computeEarGain() === 0;
+    state.dspOn = true; state.rvcOn = false;
+    const dspAllowed = computeEarGain() === 0.5;
+    state.dspOn = false; state.rvcOn = true;
+    const rvcAllowed = computeEarGain() === 0.5;
+    state.dspOn = false; state.rvcOn = false; state.earOnlyDsp = false;
+    const unrestrictedAllowed = computeEarGain() === 0.5;
+    state.earOnlyDsp = true; earSameAsMainOut = true;
     const earDedupSilencesMaster = computeEarGain() === 0;
     earSameAsMainOut = false; state.earOn = false;
     const earMutedWhenSwitchOff = computeEarGain() === 0;
@@ -1889,43 +2415,53 @@ window.__appSmokeTest = async function () {
     const outVolMathOk = Math.abs(computeOutGain() - 0.8) < 1e-6;
     state.outPlayOn = false;
     const outMuteOk = computeOutGain() === 0;
+    state.rvcOn = false; applyOutputGains(true);
+    const rvcOffRoutesMic = micSourceGain && rvcOutGain ? micSourceGain.gain.value === 1 && rvcOutGain.gain.value === 0 : false;
+    state.rvcOn = true; applyOutputGains(true);
+    const rvcOnRoutesModel = micSourceGain && rvcOutGain ? micSourceGain.gain.value === 0 && rvcOutGain.gain.value === 1 && dspOutGain.gain.value === 0 && bypassGain.gain.value === 1 : false;
     Object.assign(state, savedGate);
     earSameAsMainOut = savedGate.earSameAsMainOut;
-    applyOutputGains(true);
-    const savedPresetSnap = { sel: state.selectedPresetId, params: { ...state.params }, fx: state.fxStyleId, dspOn: state.dspOn };
+    applyOutputGains(true); applyParamsToAudio(true);
+    out.gateOk = origBlocked && dspAllowed && rvcAllowed && unrestrictedAllowed && earDedupSilencesMaster && earMutedWhenSwitchOff && outVolMathOk && outMuteOk && rvcOffRoutesMic && rvcOnRoutesModel;
+
+    const savedPresetSnap = { sel: state.selectedPresetId, params: { ...state.params }, fx: state.fxStyleId, dspOn: state.dspOn, rvcOn: state.rvcOn };
+    state.rvcOn = false;
     selectPreset('p_origin', false);
-    const originPresetDspOff = state.dspOn === false && $('dspSwitch').getAttribute('aria-checked') === 'false';
+    const originPresetDspOff = state.dspOn === false && state.rvcOn === false && $('dspSwitch').getAttribute('aria-checked') === 'false';
     selectPreset('v_hel', false);
     const voicePresetDspOn = state.dspOn === true;
-    Object.assign(state, { selectedPresetId: savedPresetSnap.sel, params: savedPresetSnap.params, fxStyleId: savedPresetSnap.fx, dspOn: savedPresetSnap.dspOn });
+    const bpPreset = findPreset('v_buddha');
+    out.buddhaCleanOk = Boolean(bpPreset) && bpPreset.params.reverb <= 30 && bpPreset.params.delay <= 15 && bpPreset.params.bright > 0 && bpPreset.params.compress <= 25 && getFxStyleMeta('v_buddha').revWetScale < 1;
+    selectPreset('v_buddha', false);
+    out.buddhaStackPresetOk = state.dspOn === true && state.rvcPitch === -4 && state.params.reverb === 24 && state.params.delay === 12;
+    Object.assign(state, { selectedPresetId: savedPresetSnap.sel, params: savedPresetSnap.params, fxStyleId: savedPresetSnap.fx, dspOn: savedPresetSnap.dspOn, rvcOn: savedPresetSnap.rvcOn });
     syncParamsToAllSliders(); applyParamsToAudio(true); syncTopButtons(); refreshPresetSelection(); updateSyncTag();
     const tbEl = document.querySelector('.win-titlebar');
     const y0 = window.scrollY;
     window.scrollTo(0, 500);
     const tbRect = tbEl.getBoundingClientRect();
-    const titlebarFixedOk = getComputedStyle(tbEl).position === 'fixed' && Math.abs(tbRect.top) < 1;
+    out.titlebarFixedOk = getComputedStyle(tbEl).position === 'fixed' && Math.abs(tbRect.top) < 1;
     window.scrollTo(0, y0);
     out.originPresetOk = originPresetDspOff && voicePresetDspOn;
-    out.titlebarFixedOk = titlebarFixedOk;
-    out.gateOk = bypassBlockedWhenOnlyDsp && bypassStillBlockedWhenDspOn && bypassAllowedWhenUnrestricted && earMasterWhenOn && earDedupSilencesMaster && earMutedWhenSwitchOff && outVolMathOk && outMuteOk;
 
     // Manage-mode, unified delete, tuner modal cancel/save, and 30-day trash restore round-trip (restores state afterwards).
     const snap = {
-      params: { ...state.params }, sel: state.selectedPresetId, fx: state.fxStyleId, dspOn: state.dspOn,
-      custom: state.customPresets.slice(), mode: state.mode, hidden: state.hiddenBuiltinIds.slice(), trash: state.presetTrash.slice(),
+      params: { ...state.params }, sel: state.selectedPresetId, fx: state.fxStyleId, dspOn: state.dspOn, rvcOn: state.rvcOn,
+      custom: state.customPresets.slice(), mode: state.mode, hidden: state.hiddenBuiltinIds.slice(), trash: state.presetTrash.slice(), overrides: { ...state.builtinOverrides },
     };
     try {
-      state.customPresets = []; state.hiddenBuiltinIds = []; state.presetTrash = [];
+      state.customPresets = []; state.hiddenBuiltinIds = []; state.presetTrash = []; state.builtinOverrides = {};
       state.mode = 'preset';
-      // 1. Manage mode: built-in cards also get '-' delete button and + 新增 card appears
+      // 1. Manage mode: built-in cards also get '-' delete button, edit button and + 新增 card appears
       setManageMode(true);
       const builtinDelCount = document.querySelectorAll('#voiceGrid .v-del-btn').length;
-      const addCardOk = Boolean($('addPresetCardBtn')) && $('manageModeBtn').textContent === '完成';
+      const editBtnCount = document.querySelectorAll('#voiceGrid .v-edit-btn').length;
+      const addCardOk = Boolean($('addPresetCardBtn')) && $('manageModeBtn').textContent === '完成' && editBtnCount === 4;
 
       // 2. Delete a builtin preset via its '-' button -> hidden and in trash
-      const alienDelBtn = document.querySelector('#voiceGrid [data-vid="v_alien"] .v-del-btn');
-      alienDelBtn.click();
-      const builtinDeleted = !document.querySelector('#voiceGrid [data-vid="v_alien"]') && state.hiddenBuiltinIds.includes('v_alien') && state.presetTrash.length === 1;
+      const helDelBtn = document.querySelector('#voiceGrid [data-vid="v_hel"] .v-del-btn');
+      helDelBtn.click();
+      const builtinDeleted = !document.querySelector('#voiceGrid [data-vid="v_hel"]') && state.hiddenBuiltinIds.includes('v_hel') && state.presetTrash.length === 1;
 
       // 3. Add via manage-mode + card -> tuner modal defaults to current params, edit then CANCEL restores
       editParam('pitch', -2.5);
@@ -1963,7 +2499,7 @@ window.__appSmokeTest = async function () {
       document.querySelector('#trashList [data-restore-key="' + builtinKey + '"]').click();
       closeTrashDialog();
       const bothRestored = state.presetTrash.length === 0 && state.hiddenBuiltinIds.length === 0 && state.customPresets.length === 1
-        && Boolean(document.querySelector('#voiceGrid [data-vid="v_alien"]')) && Boolean(document.querySelector('#voiceGrid [data-vid="' + newCustomId + '"]'));
+        && Boolean(document.querySelector('#voiceGrid [data-vid="v_hel"]')) && Boolean(document.querySelector('#voiceGrid [data-vid="' + newCustomId + '"]'));
 
       // 5.5 Optional icon upload in tuner modal: synthesize PNG file, resize, save, delete & restore keeps icon
       const cnv = document.createElement('canvas'); cnv.width = 160; cnv.height = 120;
@@ -1991,13 +2527,41 @@ window.__appSmokeTest = async function () {
       pruneExpiredTrash();
       const expiryOk = !state.presetTrash.some(t => t.key === 'tr_old_test');
 
-      out.customDbg = { builtinDelCount, addCardOk, builtinDeleted, defaultLoaded, editedLive, cancelRestored, savedAfterConfirm, bothInTrash, trashRows, bothRestored, iconHandled, previewIsData, iconSaved, iconRestoreOk, expiryOk };
-      out.customOk = builtinDelCount === 19 && addCardOk && builtinDeleted && defaultLoaded && editedLive && cancelRestored && savedAfterConfirm && bothInTrash && trashRows === 2 && bothRestored && iconHandled && previewIsData && iconSaved && iconRestoreOk && expiryOk;
+      // 7. Edit existing builtin preset via manage-mode edit button (override + persistence + restore default), edit custom in place, and console save-preset button
+      setManageMode(true);
+      document.querySelector('#voiceGrid [data-vid="v_hel"] .v-edit-btn').click();
+      const builtinEditOpened = isTunerOpen() && tunerEditId === 'v_hel' && $('tunerDialogTitle').textContent === '编辑预设' && Number($('tunerPitchNum').value) === 8;
+      $('t_pv_reverb').value = '20'; $('t_pv_reverb').dispatchEvent(new Event('input', { bubbles: true }));
+      confirmTunerPresetDialog();
+      const savedLs = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
+      const builtinOverrideOk = !isTunerOpen() && findPreset('v_hel').params.reverb === 20 && findPreset('v_hel').params.pitch === 8
+        && Boolean(state.builtinOverrides.v_hel) && Boolean(savedLs.builtinOverrides && savedLs.builtinOverrides.v_hel && savedLs.builtinOverrides.v_hel.params.reverb === 20);
+      openTunerPresetDialog('v_hel');
+      restoreTunerBuiltinDefault();
+      const builtinDefaultRestored = !state.builtinOverrides.v_hel && findPreset('v_hel').params.reverb === 0;
+
+      setManageMode(true);
+      document.querySelector('#voiceGrid [data-vid="' + newCustomId + '"] .v-edit-btn').click();
+      $('tunerPitchNum').value = '5'; $('tunerPitchNum').dispatchEvent(new Event('input', { bubbles: true }));
+      confirmTunerPresetDialog();
+      const customInPlaceOk = state.customPresets.length === 1 && state.customPresets[0].id === newCustomId && state.customPresets[0].params.pitch === 5;
+
+      setMode('console');
+      $('consoleSavePresetBtn').click();
+      const consoleDialogOk = isTunerOpen() && tunerEditId === null && $('tunerDialogTitle').textContent === '新增预设';
+      $('tunerPresetNameInput').value = '调音台自检预设';
+      confirmTunerPresetDialog();
+      const consoleSavedOk = state.customPresets.some(p => p.cn === '调音台自检预设' && p.params.pitch === 5);
+      setMode('preset');
+
+      out.editPresetOk = builtinEditOpened && builtinOverrideOk && builtinDefaultRestored && customInPlaceOk && consoleDialogOk && consoleSavedOk;
+      out.customDbg = { builtinDelCount, addCardOk, editBtnCount, builtinDeleted, defaultLoaded, editedLive, cancelRestored, savedAfterConfirm, bothInTrash, trashRows, bothRestored, iconHandled, previewIsData, iconSaved, iconRestoreOk, expiryOk, builtinEditOpened, builtinOverrideOk, builtinDefaultRestored, customInPlaceOk, consoleDialogOk, consoleSavedOk };
+      out.customOk = builtinDelCount === 4 && addCardOk && builtinDeleted && defaultLoaded && editedLive && cancelRestored && savedAfterConfirm && bothInTrash && trashRows === 2 && bothRestored && iconHandled && previewIsData && iconSaved && iconRestoreOk && expiryOk && out.editPresetOk;
     } finally {
       closeTunerPresetDialog(false);
       closeTrashDialog();
-      state.customPresets = snap.custom; state.selectedPresetId = snap.sel; state.fxStyleId = snap.fx; state.dspOn = snap.dspOn;
-      state.params = snap.params; state.mode = snap.mode; state.hiddenBuiltinIds = snap.hidden; state.presetTrash = snap.trash;
+      state.customPresets = snap.custom; state.selectedPresetId = snap.sel; state.fxStyleId = snap.fx; state.dspOn = snap.dspOn; state.rvcOn = snap.rvcOn;
+      state.params = snap.params; state.mode = snap.mode; state.hiddenBuiltinIds = snap.hidden; state.presetTrash = snap.trash; state.builtinOverrides = snap.overrides;
       state.presetManageMode = false;
       syncParamsToAllSliders(); applyParamsToAudio(true); buildPresetsView(); updateSyncTag(); setMode(snap.mode); saveState();
     }
@@ -2035,7 +2599,7 @@ window.__appSmokeTest = async function () {
     const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02 && out.envCorrMinus35 > 0.94 && out.envCorrPlus5 > 0.94;
     const driveOk = out.ratioDrive > Math.max(0.05, out.ratioClean * 20);
     out.errors = window.__jsErrors.slice();
-    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 19 && out.proFieldCount === 10 && out.cards === 19 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
+    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 4 && out.proFieldCount === 10 && out.cards === 4 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.buddhaCleanOk && out.buddhaStackPresetOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
   } catch (e) {
     out.ok = false;
     out.error = String(e && e.stack || e);
@@ -2055,6 +2619,7 @@ document.querySelectorAll('[data-nudge]').forEach(b => b.addEventListener('click
 initConsoleSliders();
 initTunerControls();
 initVolumeAndEarControls();
+initRvcControls();
 initHotkeyControls();
 buildPresetsView();
 applyTheme();
@@ -2080,5 +2645,11 @@ setMode('preset');
   syncTopButtons();
   applyParamsToAudio(true);
   await syncEngineRunning();
+  if (state.rvcOn) {
+    state.rvcOn = false;
+    const restored = await setRvcOn(true);
+    if (!restored) toast('RVC 自动恢复未成功', '已保留开关默认关闭，可检查 RVC 目录后手动开启');
+  }
+  refreshRvcEnvironment(false);
   window.__appReady = true;
 })();

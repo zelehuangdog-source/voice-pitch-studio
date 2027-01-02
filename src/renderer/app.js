@@ -796,7 +796,7 @@ function initVolumeAndEarControls() {
 // ---------------- RVC AI streaming bridge & controls ----------------
 let rvcModelsCache = [];
 const rvcBridge = {
-  port: 0, blockSamples: 12000, sampleRate: 48000, starting: false,
+  port: 0, blockSamples: 12000, sampleRate: 48000, starting: false, pendingOn: false, startingTask: null, startSeq: 0,
   sending: false, errCount: 0, avgMs: 100,
   inRing: new Float32Array(48000 * 4), inR: 0, inW: 0, inCount: 0,
   configTimer: null, configSeq: 0, deviceInfo: '', inferMsText: '', epoch: 0,
@@ -924,6 +924,9 @@ async function pumpRvcInference() {
 async function setRvcOn(on) {
   on = Boolean(on);
   if (!on) {
+    const wasPendingStart = rvcBridge.starting && rvcBridge.pendingOn;
+    rvcBridge.startSeq++; // 作废尚未完成的开启意图：模型继续后台加载，但声音通道保持关闭
+    rvcBridge.pendingOn = false;
     state.rvcOn = false;
     if (rvcWorkletNode) rvcWorkletNode.port.postMessage({ type: 'reset' });
     clearRvcInputBuffer();
@@ -932,53 +935,68 @@ async function setRvcOn(on) {
     applyParamsToAudio();
     syncTopButtons();
     syncRvcUi();
+    if (wasPendingStart) toast('RVC 变声通道已关闭', '模型会在后台继续加载完成并待命，下次开启可直接使用');
     return true;
   }
   if (state.rvcOn && rvcBridge.port) return true;
-  if (rvcBridge.starting) return false;
   if (!window.desktopAPI || !window.desktopAPI.rvcStart) {
     toast('RVC 不可用', '当前环境不支持桌面端 RVC 推理服务');
     return false;
   }
+  const seq = ++rvcBridge.startSeq;
+  rvcBridge.pendingOn = true;
   rvcBridge.starting = true;
+  syncTopButtons();
   syncRvcUi();
-  try {
-    await refreshRvcEnvironment(false);
-    ensureBuddhaRvcSelection();
-    if (!state.rvcModelPath) throw new Error('没有找到可选的 .pth 模型');
-    await ensureRvcWorkletNode();
-    if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
-    syncRvcUi();
-    const res = await window.desktopAPI.rvcStart(rvcBuildOpts());
-    if (!res || !res.ok) throw new Error((res && res.error) || 'RVC 引擎启动失败');
-    rvcBridge.port = res.port;
-    rvcBridge.blockSamples = res.blockSamples || 12000;
-    rvcBridge.sampleRate = res.sampleRate || 48000;
-    rvcBridge.errCount = 0;
-    rvcBridge.avgMs = 0;
-    if (res.health) rvcBridge.deviceInfo = (res.health.cuda ? 'GPU ' : 'CPU ') + (res.health.device || '');
-    clearRvcInputBuffer();
-    rvcWorkletNode.port.postMessage({ type: 'reset' });
-    rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
-    state.rvcOn = true;
-    saveState();
-    applyOutputGains();
-    applyParamsToAudio();
-    syncTopButtons();
-    toast('RVC 变声已开启', state.dspOn ? '当前为 RVC + DSP 叠加模式（DSP 变调已跳过）' : '当前为纯 RVC 模型原声输出，最贴合模型本色');
-    return true;
-  } catch (err) {
-    state.rvcOn = false;
-    saveState();
-    applyOutputGains();
-    applyParamsToAudio();
-    syncTopButtons();
-    toast('RVC 开启失败', String(err && err.message || err).slice(0, 160));
-    return false;
-  } finally {
-    rvcBridge.starting = false;
-    syncRvcUi();
+  if (!rvcBridge.startingTask) {
+    // 模型加载任务与变声通道解耦：用户在加载中关闭通道时，模型仍在后台加载完并热待命
+    rvcBridge.startingTask = (async () => {
+      try {
+        await refreshRvcEnvironment(false);
+        ensureBuddhaRvcSelection();
+        if (!state.rvcModelPath) return { ok: false, error: '没有找到可选的 .pth 模型' };
+        await ensureRvcWorkletNode();
+        if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
+        return await window.desktopAPI.rvcStart(rvcBuildOpts());
+      } catch (err) {
+        return { ok: false, error: String(err && err.message || err) };
+      }
+    })().finally(() => {
+      rvcBridge.startingTask = null;
+      rvcBridge.starting = false;
+      syncTopButtons();
+      syncRvcUi();
+    });
   }
+  const res = await rvcBridge.startingTask;
+  if (seq !== rvcBridge.startSeq || !rvcBridge.pendingOn) return false;
+  if (!res || !res.ok) {
+    state.rvcOn = false;
+    rvcBridge.pendingOn = false;
+    saveState();
+    applyOutputGains();
+    applyParamsToAudio();
+    syncTopButtons();
+    syncRvcUi();
+    toast('RVC 开启失败', String((res && res.error) || 'RVC 引擎启动失败').slice(0, 160));
+    return false;
+  }
+  rvcBridge.port = res.port;
+  rvcBridge.blockSamples = res.blockSamples || 12000;
+  rvcBridge.sampleRate = res.sampleRate || 48000;
+  rvcBridge.errCount = 0;
+  rvcBridge.avgMs = 0;
+  if (res.health) rvcBridge.deviceInfo = (res.health.cuda ? 'GPU ' : 'CPU ') + (res.health.device || '');
+  clearRvcInputBuffer();
+  rvcWorkletNode.port.postMessage({ type: 'reset' });
+  rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
+  state.rvcOn = true;
+  saveState();
+  applyOutputGains();
+  applyParamsToAudio();
+  syncTopButtons();
+  toast('RVC 变声已开启', state.dspOn ? '当前为 RVC + DSP 叠加模式（DSP 变调已跳过）' : '当前为纯 RVC 模型原声输出，最贴合模型本色');
+  return true;
 }
 
 function scheduleRvcConfigSync(resetAudio) {
@@ -1009,7 +1027,7 @@ function syncRvcUi() {
   if (!st || !dot) return;
   let color = 'hsl(var(--muted-foreground))';
   if (rvcBridge.starting) {
-    st.textContent = '正在启动 RVC 引擎并加载模型（首次约 10～30 秒）…';
+    st.textContent = rvcBridge.pendingOn ? '正在启动 RVC 引擎并加载模型（首次约 10～30 秒）…' : '通道已关闭 · 模型正在后台继续加载（完成后下次开启可秒切）…';
     color = '#2563eb';
   } else if (state.rvcOn) {
     const devTxt = rvcBridge.deviceInfo ? ' · ' + rvcBridge.deviceInfo : '';
@@ -1026,9 +1044,38 @@ function syncRvcUi() {
   }
   dot.style.background = color;
   if (hint) {
-    if (state.rvcOn && state.dspOn) hint.textContent = '当前为 RVC + DSP 叠加：RVC 负责音色与音高，DSP 负责音色润色与殿音回音（已自动跳过 DSP 变调，避免声音变糊或双重变调）。';
-    else if (state.rvcOn) hint.textContent = '当前为纯 RVC 模型原声输出：完全绕过 DSP 参数，最贴合 RVC 模型本身音色。想加殿音回音可再开启顶部「DSP 变声」。';
-    else hint.textContent = '开启上方「RVC 变声」即生效。只开 RVC 变声（关掉 DSP 变声）就是纯模型原声输出，不调任何 DSP 参数、最贴合模型本色。';
+    const line = (txt, c) => '<div style="margin:3px 0;' + (c ? 'color:' + c + ';' : '') + '">' + txt + '</div>';
+    const okC = '#16a34a', noC = '#d97706';
+    if (state.rvcOn && state.dspOn) {
+      hint.innerHTML =
+        line('<b>当前：RVC + DSP 叠加</b> — RVC 负责音色与音高，DSP 负责音色润色与殿音回音。')
+        + line('<b>不生效的 DSP 只有 1 项：</b>音调变调（调音台的音调半音数，自动跳过防止双重变调发糊）。改音高请调上方「RVC 音高」滑块。', noC)
+        + line('<b>仍生效的其余全部 DSP：</b>音色共鸣(EQ)、低频厚度、明亮度、恶噪低吼、沙哑嘶吼、播音压缩、机器人电音、大殿混响强度、混响空间时长、回声强度。', okC);
+    } else if (state.rvcOn) {
+      hint.innerHTML =
+        line('<b>当前：纯 RVC 模型原声</b> — 直连输出绕过音效链，<b>全部 DSP 变调/音效参数都不生效</b>，最贴合模型本色。')
+        + line('<b>不生效：</b>DSP 所有参数（音调变调、音色共鸣 EQ、低频/明亮度、低吼/嘶吼、压缩、电音、混响、回声）。', noC)
+        + line('<b>仍生效：</b>输入录制音量、输出/耳返音量' + (state.aiDenoise ? '、AI 降噪（在 RVC 前净化麦克风输入）' : '') + '。想加殿音回音可再开启顶部「DSP 变声」（仍不叠加音调变调）。', okC);
+    } else if (state.dspOn) {
+      hint.innerHTML =
+        line('<b>当前：纯 DSP 变声</b>（RVC 未开启）— 调音台与预设里的 <b>DSP 参数全部生效</b>（含音调变调、音色共鸣、EQ、压缩、电音、混响、回声）。')
+        + (rvcBridge.port ? line('RVC 模型目前在后台热待命（通道关闭、CPU 0%），开启「RVC 变声」可快速切入；点「停止引擎」可释放内存。', okC) : '');
+    } else {
+      hint.innerHTML = line('<b>当前：原声直通</b> — DSP 与 RVC 变声都未开启，不经过变调与音效链（输入/输出音量设置仍生效）。');
+    }
+  }
+  const cNote = $('consoleRvcDspNote'), cTag = $('consolePitchRvcTag');
+  if (cTag) cTag.style.display = state.rvcOn ? '' : 'none';
+  if (cNote) {
+    if (state.rvcOn && state.dspOn) {
+      cNote.style.display = ''; cNote.style.background = 'rgba(37,99,235,.07)'; cNote.style.borderColor = 'rgba(37,99,235,.25)';
+      cNote.innerHTML = '<b style="color:#2563eb;">RVC + DSP 开启中：</b>本页「音调（半音）」不生效（由 RVC 卡片「RVC 音高」控制）；音色共鸣、低频/明亮度、低吼/嘶吼、压缩、电音、混响、回声均正常生效。';
+    } else if (state.rvcOn && !state.dspOn) {
+      cNote.style.display = ''; cNote.style.background = 'rgba(217,119,6,.08)'; cNote.style.borderColor = 'rgba(217,119,6,.3)';
+      cNote.innerHTML = '<b style="color:#d97706;">当前为纯 RVC 模式（顶部「DSP 变声」已关）：</b>本页全部 DSP 调音参数都不生效，只输出 RVC 模型原声。要叠加音色润色/殿音回音请打开顶部「DSP 变声」。';
+    } else {
+      cNote.style.display = 'none';
+    }
   }
 }
 
@@ -1151,7 +1198,11 @@ function initRvcControls() {
     }
   });
   $('rvcStopEngineBtn').addEventListener('click', async () => {
-    if (state.rvcOn) await setRvcOn(false);
+    await setRvcOn(false);
+    rvcBridge.startSeq++;
+    rvcBridge.pendingOn = false;
+    rvcBridge.starting = false;
+    rvcBridge.startingTask = null;
     if (window.desktopAPI) await window.desktopAPI.rvcStop();
     rvcBridge.port = 0; rvcBridge.inferMsText = '';
     syncRvcUi();
@@ -1259,12 +1310,19 @@ function syncTopButtons() {
   $('inRecSwitch').setAttribute('aria-checked', state.inRecOn ? 'true' : 'false');
   $('outPlaySwitch').setAttribute('aria-checked', state.outPlayOn ? 'true' : 'false');
   $('dspSwitch').setAttribute('aria-checked', state.dspOn ? 'true' : 'false');
-  $('rvcSwitch').setAttribute('aria-checked', state.rvcOn ? 'true' : 'false');
+  const loadingUi = rvcBridge.starting && rvcBridge.pendingOn;
+  const rvcSw = $('rvcSwitch');
+  rvcSw.setAttribute('aria-checked', state.rvcOn ? 'true' : 'false');
+  rvcSw.classList.toggle('is-loading', loadingUi);
+  rvcSw.setAttribute('aria-busy', loadingUi ? 'true' : 'false');
+  const rvcItem = document.querySelector('[data-toggle-switch="rvcSwitch"]');
+  if (rvcItem) rvcItem.title = loadingUi ? 'RVC 模型加载中…点击关闭 RVC 变声通道（模型继续加载）' : '开启 / 关闭 RVC AI 模型变声';
   $('denoiseSwitch').setAttribute('aria-checked', state.aiDenoise ? 'true' : 'false');
   let connTxt = '变声运行中', ok = true;
   if (!state.inRecOn && !state.outPlayOn) { connTxt = '设备通路已关'; ok = false; }
   else if (!state.inRecOn) { connTxt = '输入录制已停'; ok = false; }
   else if (!state.outPlayOn) { connTxt = '输出播放已停'; ok = false; }
+  else if (loadingUi) { connTxt = 'RVC 启动中（点击可关通道）'; ok = true; }
   else if (state.dspOn && state.rvcOn) { connTxt = 'DSP + RVC 变声中'; ok = true; }
   else if (state.rvcOn) { connTxt = 'RVC 变声运行中'; ok = true; }
   else if (state.dspOn) { connTxt = 'DSP 变声运行中'; ok = true; }
@@ -1334,7 +1392,7 @@ const switchActions = {
   inRecSwitch: () => setInRecOn(!state.inRecOn),
   outPlaySwitch: () => setOutPlayOn(!state.outPlayOn),
   dspSwitch: () => { setDspOn(!state.dspOn); },
-  rvcSwitch: () => { setRvcOn(!state.rvcOn); },
+  rvcSwitch: () => { setRvcOn(rvcBridge.pendingOn || state.rvcOn ? false : true); },
   denoiseSwitch: () => toggleDenoise(),
 };
 
@@ -2421,6 +2479,20 @@ window.__appSmokeTest = async function () {
     const rvcOnRoutesModel = micSourceGain && rvcOutGain ? micSourceGain.gain.value === 0 && rvcOutGain.gain.value === 1 && dspOutGain.gain.value === 0 && bypassGain.gain.value === 1 : false;
     Object.assign(state, savedGate);
     earSameAsMainOut = savedGate.earSameAsMainOut;
+    rvcBridge.starting = true; rvcBridge.pendingOn = true; syncTopButtons();
+    const rvcLoadingVisualOk = $('rvcSwitch').classList.contains('is-loading') && $('connText').textContent.indexOf('RVC 启动中') >= 0 && $('rvcSwitch').getAttribute('aria-busy') === 'true';
+    await setRvcOn(false);
+    const rvcCancelStateOk = rvcBridge.starting && !rvcBridge.pendingOn && !$('rvcSwitch').classList.contains('is-loading') && state.rvcOn === false;
+    rvcBridge.starting = false; syncTopButtons();
+    out.rvcSwitchFeedbackOk = rvcLoadingVisualOk && rvcCancelStateOk;
+    const savedDspDoc = state.dspOn;
+    state.rvcOn = true; state.dspOn = true; applyOutputGains(true);
+    const docStackOk = $('rvcModeHint').innerHTML.indexOf('只有 1 项') >= 0 && $('consoleRvcDspNote').style.display !== 'none' && $('consolePitchRvcTag').style.display !== 'none';
+    state.rvcOn = true; state.dspOn = false; applyOutputGains(true);
+    const docPureOk = $('rvcModeHint').innerHTML.indexOf('都不生效') >= 0 && $('consoleRvcDspNote').innerHTML.indexOf('都不生效') >= 0;
+    state.rvcOn = false; state.dspOn = savedDspDoc; applyOutputGains(true);
+    out.rvcDspDocUiOk = docStackOk && docPureOk && $('consoleRvcDspNote').style.display === 'none' && $('consolePitchRvcTag').style.display === 'none';
+    Object.assign(state, savedGate);
     applyOutputGains(true); applyParamsToAudio(true);
     out.gateOk = origBlocked && dspAllowed && rvcAllowed && unrestrictedAllowed && earDedupSilencesMaster && earMutedWhenSwitchOff && outVolMathOk && outMuteOk && rvcOffRoutesMic && rvcOnRoutesModel;
 
@@ -2599,7 +2671,7 @@ window.__appSmokeTest = async function () {
     const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02 && out.envCorrMinus35 > 0.94 && out.envCorrPlus5 > 0.94;
     const driveOk = out.ratioDrive > Math.max(0.05, out.ratioClean * 20);
     out.errors = window.__jsErrors.slice();
-    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 4 && out.proFieldCount === 10 && out.cards === 4 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.buddhaCleanOk && out.buddhaStackPresetOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
+    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 4 && out.proFieldCount === 10 && out.cards === 4 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.rvcSwitchFeedbackOk && out.rvcDspDocUiOk && out.buddhaCleanOk && out.buddhaStackPresetOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
   } catch (e) {
     out.ok = false;
     out.error = String(e && e.stack || e);

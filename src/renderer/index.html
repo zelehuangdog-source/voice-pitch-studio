@@ -100,12 +100,15 @@
           </div>
         </div>
 
+        <div id="consoleRvcDspNote" class="rounded-lg border px-3 py-2 mb-3 text-xs leading-relaxed" style="display:none;color:hsl(var(--foreground));"></div>
+
         <!-- Default: only pitch controls -->
         <div class="rounded-lg border p-4 bg-muted/20">
           <div class="flex items-end justify-between flex-wrap gap-3 mb-4">
-            <div class="flex items-baseline gap-2.5">
+            <div class="flex items-baseline gap-2.5 flex-wrap">
               <input id="consolePitchNum" type="number" inputmode="decimal" step="0.1" min="-12" max="12" value="0.0" class="pitch-num-input mono-num" title="点击输入具体音调数值，回车确认" aria-label="音调半音数值输入">
               <span class="text-xs text-muted-foreground">音调（半音）· 可直接输入数值</span>
+              <span id="consolePitchRvcTag" class="text-[11px] font-semibold" style="display:none;color:#2563eb;background:rgba(37,99,235,.1);padding:2px 8px;border-radius:999px;">RVC 接管音高 · 本项不变调</span>
             </div>
             <div class="flex items-center gap-1.5 flex-wrap">
               <button type="button" class="btn btn-outline btn-xs mono-num" data-nudge="-1">-1</button>

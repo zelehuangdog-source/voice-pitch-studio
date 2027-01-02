@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('desktopAPI', {
   rvcSetRoot: (dir) => ipcRenderer.invoke('rvc:set-root', dir),
   rvcStart: (opts) => ipcRenderer.invoke('rvc:start', opts),
   rvcConfigure: (opts) => ipcRenderer.invoke('rvc:configure', opts),
+  rvcUnloadModel: (modelPath) => ipcRenderer.invoke('rvc:unload-model', modelPath),
   rvcStop: () => ipcRenderer.invoke('rvc:stop'),
   rvcImportModel: () => ipcRenderer.invoke('rvc:import-model'),
   rvcOpenModelsFolder: () => ipcRenderer.invoke('rvc:open-models-folder'),

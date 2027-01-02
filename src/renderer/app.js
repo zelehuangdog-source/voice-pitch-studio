@@ -27,6 +27,45 @@ function toast(msg, desc) {
 const LS_KEY = 'voice_pitch_studio_v2';
 const BASE_PARAMS = { pitch: 0, formant: 0, bass: 0, growl: 0, bright: 0, drive: 0, reverb: 0, decay: 1.8, compress: 0, delay: 0, robot: 0 };
 const CUSTOM_PRESET_IMG = 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v4"/><path d="M6 6v12"/><path d="M10 3v18"/><path d="M14 7v10"/><path d="M18 5v14"/><path d="M22 10v4"/></svg>');
+const RVC_WARM_LIMITS = [1, 2, 3, 4, 6];
+
+function clampRvcWarmLimit(v) {
+  const n = Math.round(Number(v));
+  return RVC_WARM_LIMITS.includes(n) ? n : 2;
+}
+function rvcBasename(p) {
+  return String(p || '').split(/[\\/]/).pop() || '';
+}
+function defaultRvcPresetCfg(enabled, overrides) {
+  const base = {
+    enabled: Boolean(enabled),
+    modelFile: rvcBasename(state.rvcModelPath),
+    modelPath: state.rvcModelPath || '',
+    pitch: state.rvcPitch,
+    formant: state.rvcFormant,
+    indexRate: state.rvcIndexRate,
+    f0Method: state.rvcF0Method,
+    blockTime: state.rvcBlockTime,
+    rmsMixRate: state.rvcRmsMixRate,
+  };
+  return Object.assign(base, overrides || {});
+}
+/** 规范化预设携带的 RVC 绑定配置；未启用时统一返回 { enabled: false } */
+function normalizePresetRvc(raw) {
+  if (!raw || typeof raw !== 'object') return { enabled: false };
+  const enabled = Boolean(raw.enabled);
+  if (!enabled) return { enabled: false };
+  const out = defaultRvcPresetCfg(true);
+  if (typeof raw.modelFile === 'string') out.modelFile = raw.modelFile;
+  if (typeof raw.modelPath === 'string') out.modelPath = raw.modelPath;
+  if (typeof raw.pitch === 'number' && Number.isFinite(raw.pitch)) out.pitch = Math.max(-12, Math.min(12, raw.pitch));
+  if (typeof raw.formant === 'number' && Number.isFinite(raw.formant)) out.formant = Math.max(-6, Math.min(6, raw.formant));
+  if (typeof raw.indexRate === 'number' && Number.isFinite(raw.indexRate)) out.indexRate = Math.max(0, Math.min(1, raw.indexRate));
+  if (['rmvpe', 'fcpe', 'pm'].includes(raw.f0Method)) out.f0Method = raw.f0Method;
+  if ([0.15, 0.2, 0.25, 0.3].includes(raw.blockTime)) out.blockTime = raw.blockTime;
+  if (typeof raw.rmsMixRate === 'number' && Number.isFinite(raw.rmsMixRate)) out.rmsMixRate = Math.max(0, Math.min(1, raw.rmsMixRate));
+  return out;
+}
 const DEFAULT_HOTKEY = 'CommandOrControl+Shift+V';
 const TRASH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MINUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><path d="M5 12h14"/></svg>';
@@ -49,6 +88,7 @@ const state = {
   rvcIndexRate: 0,
   rvcBlockTime: 0.25,
   rvcRmsMixRate: 0.5,
+  rvcWarmLimit: 2,
   buddhaCleanV13B: false,
   aiDenoise: false,
   proOpen: false,
@@ -81,7 +121,7 @@ const hadSavedState = (() => {
       if (Array.isArray(s.customPresets)) {
         state.customPresets = s.customPresets.filter(p => p && typeof p.id === 'string' && p.params && typeof p.params === 'object').map(p => {
           const name = String(p.cn || p.name || '自定义预设').slice(0, 20);
-          return { id: p.id, cn: name, name, sub: typeof p.sub === 'string' ? p.sub : '', params: { ...BASE_PARAMS, ...p.params }, fxStyleId: typeof p.fxStyleId === 'string' ? p.fxStyleId : 'default', bg: typeof p.bg === 'string' ? p.bg : 'rgba(99,102,241,.12)', img: typeof p.img === 'string' && p.img.startsWith('data:image/') ? p.img : CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(p.hasCustomIcon), isCustom: true };
+          return { id: p.id, cn: name, name, sub: typeof p.sub === 'string' ? p.sub : '', params: { ...BASE_PARAMS, ...p.params }, fxStyleId: typeof p.fxStyleId === 'string' ? p.fxStyleId : 'default', bg: typeof p.bg === 'string' ? p.bg : 'rgba(99,102,241,.12)', img: typeof p.img === 'string' && p.img.startsWith('data:image/') ? p.img : CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(p.hasCustomIcon), isCustom: true, rvc: normalizePresetRvc(p.rvc), dspOn: typeof p.dspOn === 'boolean' ? p.dspOn : true };
         });
       }
       if (s.builtinOverrides && typeof s.builtinOverrides === 'object') {
@@ -111,6 +151,7 @@ const hadSavedState = (() => {
       if (typeof s.rvcIndexRate === 'number' && Number.isFinite(s.rvcIndexRate)) state.rvcIndexRate = Math.max(0, Math.min(1, s.rvcIndexRate));
       if (typeof s.rvcBlockTime === 'number' && [0.15, 0.2, 0.25, 0.3].includes(s.rvcBlockTime)) state.rvcBlockTime = s.rvcBlockTime;
       if (typeof s.rvcRmsMixRate === 'number' && Number.isFinite(s.rvcRmsMixRate)) state.rvcRmsMixRate = Math.max(0, Math.min(1, s.rvcRmsMixRate));
+      if (typeof s.rvcWarmLimit !== 'undefined') state.rvcWarmLimit = clampRvcWarmLimit(s.rvcWarmLimit);
       if (typeof s.buddhaCleanV13B === 'boolean') state.buddhaCleanV13B = s.buddhaCleanV13B;
       // v1.3.0 如来 DSP 提质：一次性替换旧版高混响/高延迟回声参数，让咬字清楚
       if (!state.buddhaCleanV13B) {
@@ -158,6 +199,7 @@ function saveState() {
       rvcIndexRate: state.rvcIndexRate,
       rvcBlockTime: state.rvcBlockTime,
       rvcRmsMixRate: state.rvcRmsMixRate,
+      rvcWarmLimit: state.rvcWarmLimit,
       buddhaCleanV13B: state.buddhaCleanV13B,
       aiDenoise: state.aiDenoise,
       alwaysOnTop: state.alwaysOnTop,
@@ -169,7 +211,7 @@ function saveState() {
       earOnlyDsp: state.earOnlyDsp,
       earDeviceId: state.earDeviceId,
       earVol: state.earVol,
-      customPresets: state.customPresets.map(p => ({ id: p.id, cn: p.cn, sub: p.sub, params: p.params, fxStyleId: p.fxStyleId, bg: p.bg, img: p.img, hasCustomIcon: p.hasCustomIcon })),
+      customPresets: state.customPresets.map(p => ({ id: p.id, cn: p.cn, sub: p.sub, params: p.params, fxStyleId: p.fxStyleId, bg: p.bg, img: p.img, hasCustomIcon: p.hasCustomIcon, rvc: normalizePresetRvc(p.rvc), dspOn: typeof p.dspOn === 'boolean' ? p.dspOn : true })),
       builtinOverrides: state.builtinOverrides,
       hiddenBuiltinIds: state.hiddenBuiltinIds.slice(),
       presetTrash: state.presetTrash,
@@ -797,7 +839,8 @@ function initVolumeAndEarControls() {
 let rvcModelsCache = [];
 const rvcBridge = {
   port: 0, blockSamples: 12000, sampleRate: 48000, starting: false, pendingOn: false, startingTask: null, startSeq: 0,
-  sending: false, errCount: 0, avgMs: 100,
+  sending: false, errCount: 0, avgMs: 100, switching: false, loadedModelPath: '',
+  warmInfo: null, memInfo: null, desiredModelFile: '', healthFetching: false, lastWarmRenderKey: '',
   inRing: new Float32Array(48000 * 4), inR: 0, inW: 0, inCount: 0,
   configTimer: null, configSeq: 0, deviceInfo: '', inferMsText: '', epoch: 0,
 };
@@ -815,6 +858,7 @@ function rvcBuildOpts() {
     crossfadeTime: 0.04,
     extraTime: 1.2,
     rmsMixRate: state.rvcRmsMixRate,
+    warmLimit: state.rvcWarmLimit,
   };
 }
 
@@ -829,6 +873,15 @@ function pickDefaultBuddhaModel(models) {
 
 function ensureBuddhaRvcSelection() {
   if (!rvcModelsCache.length) return;
+  // 优先解析预设指定的 modelFile（跨机器路径不同也能找到同名内置/导入模型）
+  if (rvcBridge.desiredModelFile) {
+    const want = rvcModelsCache.find(m => m.fileName === rvcBridge.desiredModelFile);
+    if (want) {
+      state.rvcModelPath = want.pthPath;
+      rvcBridge.desiredModelFile = '';
+      return;
+    }
+  }
   if (!state.rvcModelPath || !rvcModelsCache.some(m => m.pthPath === state.rvcModelPath)) {
     const bm = pickDefaultBuddhaModel(rvcModelsCache);
     state.rvcModelPath = bm ? bm.pthPath : rvcModelsCache[0].pthPath;
@@ -858,7 +911,7 @@ function clearRvcInputBuffer() {
 }
 
 function pushRvcInput(arr) {
-  if (!state.rvcOn) return;
+  if (!state.rvcOn || rvcBridge.switching) return;
   const ring = rvcBridge.inRing, N = ring.length;
   for (let i = 0; i < arr.length; i++) {
     if (rvcBridge.inCount >= N) {
@@ -873,7 +926,7 @@ function pushRvcInput(arr) {
 }
 
 async function pumpRvcInference() {
-  if (!state.rvcOn || !rvcBridge.port || rvcBridge.sending) return;
+  if (!state.rvcOn || !rvcBridge.port || rvcBridge.sending || rvcBridge.switching) return;
   const bs = rvcBridge.blockSamples;
   const ring = rvcBridge.inRing, N = ring.length;
   // Bound backlog to at most 2 blocks by dropping whole oldest blocks: prevents unbounded latency drift.
@@ -892,7 +945,7 @@ async function pumpRvcInference() {
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const ms = Number(resp.headers.get('X-Infer-Ms') || 0);
     const ab = await resp.arrayBuffer();
-    if (state.rvcOn && sendPort === rvcBridge.port && ep === rvcBridge.epoch && rvcWorkletNode) {
+    if (state.rvcOn && !rvcBridge.switching && sendPort === rvcBridge.port && ep === rvcBridge.epoch && rvcWorkletNode) {
       const out = new Float32Array(ab);
       rvcWorkletNode.port.postMessage({ type: 'out', data: out }, [out.buffer]);
       if (ms > 0) {
@@ -909,8 +962,8 @@ async function pumpRvcInference() {
     pumpRvcInference();
   } catch (err) {
     rvcBridge.sending = false;
+    if (!state.rvcOn || sendPort !== rvcBridge.port || rvcBridge.switching) return;
     rvcBridge.errCount++;
-    if (!state.rvcOn || sendPort !== rvcBridge.port) return;
     if (rvcBridge.errCount >= 6) {
       toast('RVC 推理中断', 'RVC 服务连接异常，已自动切回。请检查模型或 RVC 目录后重开 RVC 变声。');
       setRvcOn(false);
@@ -921,12 +974,77 @@ async function pumpRvcInference() {
   }
 }
 
+function captureRvcWarmResult(res) {
+  if (!res) return;
+  if (res.warm) rvcBridge.warmInfo = res.warm;
+  if (res.memory) rvcBridge.memInfo = res.memory;
+}
+
+function modelLabelForPath(p) {
+  const m = rvcModelsCache.find(x => x.pthPath === p);
+  return m ? m.label : (rvcBasename(p) || '未知模型');
+}
+
+/** RVC 已在运行时切换模型：暂停推流并通过 /config 换入预热池中的模型，完成后清缓冲无缝恢复 */
+async function switchActiveRvcModel() {
+  if (!state.rvcOn || !rvcBridge.port || !window.desktopAPI) return false;
+  ensureBuddhaRvcSelection();
+  const targetModel = state.rvcModelPath;
+  if (rvcBridge.loadedModelPath && rvcBridge.loadedModelPath === targetModel) {
+    scheduleRvcConfigSync(true);
+    return true;
+  }
+  const seq = rvcBridge.startSeq;
+  rvcBridge.switching = true;
+  clearTimeout(rvcBridge.configTimer);
+  rvcBridge.configSeq++;
+  syncTopButtons();
+  syncRvcUi();
+  try {
+    await ensureRvcWorkletNode();
+    const res = await window.desktopAPI.rvcConfigure(rvcBuildOpts());
+    rvcBridge.switching = false;
+    captureRvcWarmResult(res);
+    if (seq !== rvcBridge.startSeq || !state.rvcOn) {
+      syncTopButtons(); syncRvcUi(); renderRvcWarmPanel();
+      return false;
+    }
+    if (!res || !res.ok) {
+      setRvcOn(false);
+      toast('RVC 模型切换失败，已切回纯 DSP', String((res && res.error) || '模型加载失败').slice(0, 140));
+      return false;
+    }
+    rvcBridge.loadedModelPath = res.modelPath || targetModel;
+    state.rvcModelPath = rvcBridge.loadedModelPath;
+    rvcBridge.blockSamples = res.blockSamples || rvcBridge.blockSamples;
+    clearRvcInputBuffer();
+    if (rvcWorkletNode) {
+      rvcWorkletNode.port.postMessage({ type: 'reset' });
+      rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
+    }
+    saveState();
+    applyOutputGains(true);
+    applyParamsToAudio(true);
+    syncRvcControlsUi();
+    syncTopButtons();
+    syncRvcUi();
+    toast('已切换 RVC 模型', modelLabelForPath(rvcBridge.loadedModelPath));
+    pumpRvcInference();
+    return true;
+  } catch (e) {
+    rvcBridge.switching = false;
+    setRvcOn(false);
+    return false;
+  }
+}
+
 async function setRvcOn(on) {
   on = Boolean(on);
   if (!on) {
     const wasPendingStart = rvcBridge.starting && rvcBridge.pendingOn;
     rvcBridge.startSeq++; // 作废尚未完成的开启意图：模型继续后台加载，但声音通道保持关闭
     rvcBridge.pendingOn = false;
+    rvcBridge.switching = false;
     state.rvcOn = false;
     if (rvcWorkletNode) rvcWorkletNode.port.postMessage({ type: 'reset' });
     clearRvcInputBuffer();
@@ -935,10 +1053,18 @@ async function setRvcOn(on) {
     applyParamsToAudio();
     syncTopButtons();
     syncRvcUi();
-    if (wasPendingStart) toast('RVC 变声通道已关闭', '模型会在后台继续加载完成并待命，下次开启可直接使用');
+    setTimeout(() => refreshRvcHealthSnapshot(), 600);
+    if (wasPendingStart) toast('RVC 变声通道已关闭', '模型会在后台继续加载完成并热待命（受预热上限约束），不会额外多开进程');
     return true;
   }
-  if (state.rvcOn && rvcBridge.port) return true;
+  if (state.rvcOn && rvcBridge.port) {
+    ensureBuddhaRvcSelection();
+    if (rvcBridge.loadedModelPath === state.rvcModelPath) {
+      scheduleRvcConfigSync(true);
+      return true;
+    }
+    return switchActiveRvcModel();
+  }
   if (!window.desktopAPI || !window.desktopAPI.rvcStart) {
     toast('RVC 不可用', '当前环境不支持桌面端 RVC 推理服务');
     return false;
@@ -968,8 +1094,14 @@ async function setRvcOn(on) {
       syncRvcUi();
     });
   }
-  const res = await rvcBridge.startingTask;
+  let res = await rvcBridge.startingTask;
   if (seq !== rvcBridge.startSeq || !rvcBridge.pendingOn) return false;
+  // 若加载途中用户又切到了绑定其他模型的预设，确保开声道前把模型换成当前目标模型
+  ensureBuddhaRvcSelection();
+  if (res && res.ok && state.rvcModelPath && res.modelPath !== state.rvcModelPath) {
+    try { res = await window.desktopAPI.rvcStart(rvcBuildOpts()); } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
+    if (seq !== rvcBridge.startSeq || !rvcBridge.pendingOn) return false;
+  }
   if (!res || !res.ok) {
     state.rvcOn = false;
     rvcBridge.pendingOn = false;
@@ -982,11 +1114,19 @@ async function setRvcOn(on) {
     return false;
   }
   rvcBridge.port = res.port;
+  rvcBridge.loadedModelPath = res.modelPath || state.rvcModelPath;
+  state.rvcModelPath = rvcBridge.loadedModelPath;
+  rvcBridge.desiredModelFile = '';
   rvcBridge.blockSamples = res.blockSamples || 12000;
   rvcBridge.sampleRate = res.sampleRate || 48000;
   rvcBridge.errCount = 0;
   rvcBridge.avgMs = 0;
-  if (res.health) rvcBridge.deviceInfo = (res.health.cuda ? 'GPU ' : 'CPU ') + (res.health.device || '');
+  captureRvcWarmResult(res);
+  if (res.health) {
+    rvcBridge.deviceInfo = (res.health.cuda ? 'GPU ' : 'CPU ') + (res.health.device || '');
+    if (res.health.warm) rvcBridge.warmInfo = res.health.warm;
+    if (res.health.memory) rvcBridge.memInfo = res.health.memory;
+  }
   clearRvcInputBuffer();
   rvcWorkletNode.port.postMessage({ type: 'reset' });
   rvcWorkletNode.port.postMessage({ type: 'prebuffer', frames: rvcBridge.blockSamples });
@@ -995,12 +1135,13 @@ async function setRvcOn(on) {
   applyOutputGains();
   applyParamsToAudio();
   syncTopButtons();
+  syncRvcControlsUi();
   toast('RVC 变声已开启', state.dspOn ? '当前为 RVC + DSP 叠加模式（DSP 变调已跳过）' : '当前为纯 RVC 模型原声输出，最贴合模型本色');
   return true;
 }
 
 function scheduleRvcConfigSync(resetAudio) {
-  if (!state.rvcOn || !rvcBridge.port || !window.desktopAPI) return;
+  if (!state.rvcOn || !rvcBridge.port || rvcBridge.switching || !window.desktopAPI) return;
   const seq = ++rvcBridge.configSeq;
   clearTimeout(rvcBridge.configTimer);
   rvcBridge.configTimer = setTimeout(async () => {
@@ -1011,6 +1152,8 @@ function scheduleRvcConfigSync(resetAudio) {
         toast('RVC 参数更新失败', (res && res.error ? String(res.error) : '').slice(0, 140));
         return;
       }
+      if (res.modelPath) rvcBridge.loadedModelPath = res.modelPath;
+      captureRvcWarmResult(res);
       if (resetAudio) {
         clearRvcInputBuffer();
         if (rvcWorkletNode) {
@@ -1022,11 +1165,132 @@ function scheduleRvcConfigSync(resetAudio) {
   }, 160);
 }
 
+/** 轮询一次服务端健康状态，刷新后台模型缓存列表与进程内存显示 */
+async function refreshRvcHealthSnapshot() {
+  if (!window.desktopAPI || !window.desktopAPI.rvcStatus || rvcBridge.healthFetching) return;
+  rvcBridge.healthFetching = true;
+  try {
+    const st = await window.desktopAPI.rvcStatus();
+    if (!st) return;
+    if (st.models && st.models.length) rvcModelsCache = st.models;
+    if (st.health) {
+      if (st.health.warm) rvcBridge.warmInfo = st.health.warm;
+      if (st.health.memory) rvcBridge.memInfo = st.health.memory;
+      if (st.health.ready && st.health.current && st.health.current.modelPath) {
+        rvcBridge.loadedModelPath = st.health.current.modelPath;
+      }
+    }
+    if (st.running && st.port) {
+      rvcBridge.port = st.port;
+    } else if (!st.running && !rvcBridge.starting) {
+      rvcBridge.port = 0;
+      rvcBridge.loadedModelPath = '';
+      rvcBridge.warmInfo = null;
+      rvcBridge.memInfo = null;
+      if (state.rvcOn) { state.rvcOn = false; applyOutputGains(); applyParamsToAudio(); syncTopButtons(); }
+    }
+  } catch (e) {
+  } finally {
+    rvcBridge.healthFetching = false;
+    renderRvcWarmPanel();
+  }
+}
+
+/** 卸载后台缓存中的某个模型；若它正在出声则先关闭 RVC 声道再卸载 */
+async function unloadWarmRvcModel(modelPath) {
+  if (!window.desktopAPI || !window.desktopAPI.rvcUnloadModel || !modelPath) return;
+  if (state.rvcOn && state.rvcModelPath === modelPath) {
+    await setRvcOn(false);
+  }
+  const res = await window.desktopAPI.rvcUnloadModel(modelPath);
+  if (!res || !res.ok) {
+    toast('卸载失败', String((res && res.error) || 'RVC 服务未运行').slice(0, 120));
+    return;
+  }
+  rvcBridge.warmInfo = res.warm || rvcBridge.warmInfo;
+  rvcBridge.memInfo = res.memory || rvcBridge.memInfo;
+  if (res.activeStillLoaded && res.activeModelPath) {
+    rvcBridge.loadedModelPath = res.activeModelPath;
+  } else {
+    rvcBridge.loadedModelPath = '';
+  }
+  renderRvcWarmPanel();
+  syncRvcUi();
+  toast(res.removed ? '已卸载后台模型' : '该模型已不在缓存中', modelLabelForPath(modelPath) + (res.removed ? ' 已释放权重与索引内存' : ''));
+}
+
+/** 渲染后台模型可视化列表；仅当内容变化时重绘 DOM，避免按钮闪烁或点击丢失 */
+function renderRvcWarmPanel() {
+  const listEl = $('rvcWarmModelList'), sumEl = $('rvcWarmSummaryText');
+  if (!listEl || !sumEl) return;
+  const wsel = $('rvcWarmLimitSelect');
+  if (wsel && wsel.value !== String(state.rvcWarmLimit)) wsel.value = String(state.rvcWarmLimit);
+
+  const running = Boolean(rvcBridge.port || rvcBridge.starting || (rvcBridge.warmInfo && rvcBridge.warmInfo.count > 0));
+  const models = (running && rvcBridge.warmInfo && Array.isArray(rvcBridge.warmInfo.models)) ? rvcBridge.warmInfo.models : [];
+  const rssTxt = (rvcBridge.memInfo && rvcBridge.memInfo.rssMB) ? ('进程内存约 ' + Math.round(rvcBridge.memInfo.rssMB) + ' MB · ') : '';
+  const limit = state.rvcWarmLimit;
+  const sumText = running
+    ? (rssTxt + '已缓存 ' + models.length + ' / ' + limit + ' 个模型')
+    : '引擎未启动（开启 RVC 或切到带 RVC 的预设自动启动）';
+  if (sumEl.textContent !== sumText) sumEl.textContent = sumText;
+
+  const parts = [];
+  for (let i = 0; i < models.length; i++) {
+    const m = models[i];
+    const isTarget = m.modelPath === state.rvcModelPath;
+    const isOut = Boolean(state.rvcOn && isTarget && !rvcBridge.switching);
+    const isSwitchTarget = Boolean(rvcBridge.switching && isTarget);
+    const statusBadge = isSwitchTarget
+      ? '<span class="rvc-warm-badge idle">正在切换到此模型…</span>'
+      : (isOut ? '<span class="rvc-warm-badge out">正在输出声音</span>' : '<span class="rvc-warm-badge idle">后台热待命 · 未出声</span>');
+    const lruBadge = i === 0
+      ? ('<span class="rvc-warm-badge evict">' + (models.length >= limit ? '超限优先卸载' : '最久未使用') + '</span>')
+      : '';
+    // 找出绑定了该模型的预设，方便用户理解模型为什么留在后台
+    const boundNames = [];
+    try {
+      for (const bp of allPresets()) {
+        if (!bp.rvc || !bp.rvc.enabled) continue;
+        const bName = bp.rvc.modelFile || rvcBasename(bp.rvc.modelPath);
+        if (bName && bName === rvcBasename(m.modelPath)) boundNames.push(bp.cn);
+      }
+    } catch (e) {}
+    const bindTxt = boundNames.length ? '<div class="text-[10.5px] text-muted-foreground mt-0.5">绑定预设：' + escapeHtml(boundNames.join('、')) + '</div>' : '';
+    const idxTxt = m.indexMB > 0 ? (' + 索引 ' + m.indexMB + ' MB') : '';
+    const btnLabel = isOut ? '停用并卸载' : '卸载';
+    parts.push(
+      '<div class="rvc-warm-row' + (isOut ? ' is-output' : '') + '">'
+      + '<div style="min-width:0;flex:1;">'
+      + '<div style="font-size:12px;font-weight:500;">' + escapeHtml(modelLabelForPath(m.modelPath)) + statusBadge + lruBadge + '</div>'
+      + '<div class="text-[10.5px] text-muted-foreground mt-0.5">权重约 ' + (m.weightsMB || 0) + ' MB' + idxTxt + '</div>'
+      + bindTxt
+      + '</div>'
+      + '<button type="button" class="btn btn-outline btn-xs" style="flex-shrink:0;" data-unload-rvc="' + escapeHtml(m.modelPath) + '">' + btnLabel + '</button>'
+      + '</div>'
+    );
+  }
+  if (rvcBridge.starting && !models.length) {
+    parts.push('<div class="rvc-warm-empty">正在后台加载模型，完成后会显示在这里…</div>');
+  } else if (!models.length) {
+    parts.push('<div class="rvc-warm-empty">' + (running ? '后台暂无已缓存的模型（可能已全部卸载）。' : '暂无后台模型占用。开启 RVC 后，关闭 RVC 声道或切到不带 RVC 的预设时，模型会按上限留在这里热待命。') + '</div>');
+  }
+  const html = parts.join('');
+  const key = html + '|' + sumText;
+  if (key !== rvcBridge.lastWarmRenderKey) {
+    rvcBridge.lastWarmRenderKey = key;
+    listEl.innerHTML = html;
+  }
+}
+
 function syncRvcUi() {
   const st = $('rvcStatusText'), dot = $('rvcStatusDot'), hint = $('rvcModeHint');
   if (!st || !dot) return;
   let color = 'hsl(var(--muted-foreground))';
-  if (rvcBridge.starting) {
+  if (rvcBridge.switching) {
+    st.textContent = '正在切换 RVC 模型（自动按预热上限管理缓存）…';
+    color = '#2563eb';
+  } else if (rvcBridge.starting) {
     st.textContent = rvcBridge.pendingOn ? '正在启动 RVC 引擎并加载模型（首次约 10～30 秒）…' : '通道已关闭 · 模型正在后台继续加载（完成后下次开启可秒切）…';
     color = '#2563eb';
   } else if (state.rvcOn) {
@@ -1077,6 +1341,7 @@ function syncRvcUi() {
       cNote.style.display = 'none';
     }
   }
+  renderRvcWarmPanel();
 }
 
 function syncRvcControlsUi() {
@@ -1097,6 +1362,7 @@ function syncRvcControlsUi() {
   }
   if ($('rvcF0Select')) $('rvcF0Select').value = state.rvcF0Method;
   if ($('rvcBlockSelect')) $('rvcBlockSelect').value = String(state.rvcBlockTime);
+  if ($('rvcWarmLimitSelect') && document.activeElement !== $('rvcWarmLimitSelect')) $('rvcWarmLimitSelect').value = String(state.rvcWarmLimit);
   if (rvcSliders.pitch) rvcSliders.pitch.set(state.rvcPitch);
   if (rvcSliders.formant) rvcSliders.formant.set(state.rvcFormant);
   if (rvcSliders.index) rvcSliders.index.set(Math.round(state.rvcIndexRate * 100));
@@ -1170,9 +1436,37 @@ function initRvcControls() {
   });
   $('rvcModelSelect').addEventListener('change', () => {
     state.rvcModelPath = $('rvcModelSelect').value;
+    rvcBridge.desiredModelFile = '';
     saveState();
-    if (state.rvcOn) scheduleRvcConfigSync(true);
+    if (state.rvcOn) setRvcOn(true);
   });
+  if ($('rvcWarmLimitSelect')) {
+    $('rvcWarmLimitSelect').addEventListener('change', async () => {
+      state.rvcWarmLimit = clampRvcWarmLimit($('rvcWarmLimitSelect').value);
+      saveState();
+      renderRvcWarmPanel();
+      if (rvcBridge.port && window.desktopAPI && window.desktopAPI.rvcConfigure) {
+        const before = rvcBridge.warmInfo ? rvcBridge.warmInfo.count : 0;
+        const res = await window.desktopAPI.rvcConfigure({ warmLimit: state.rvcWarmLimit });
+        captureRvcWarmResult(res);
+        renderRvcWarmPanel();
+        if (res && res.ok) {
+          const after = rvcBridge.warmInfo ? rvcBridge.warmInfo.count : before;
+          toast('已设置预热模型上限为 ' + state.rvcWarmLimit + ' 个', after < before ? ('已自动卸载 ' + (before - after) + ' 个最久未使用的模型并释放内存') : '超出上限时会自动卸载最久未使用的模型');
+        }
+      } else {
+        toast('已设置预热模型上限为 ' + state.rvcWarmLimit + ' 个', '引擎下次启动时生效');
+      }
+    });
+  }
+  if ($('rvcWarmModelList')) {
+    $('rvcWarmModelList').addEventListener('click', e => {
+      const btn = e.target.closest('[data-unload-rvc]');
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
+      unloadWarmRvcModel(btn.getAttribute('data-unload-rvc')).finally(() => { btn.disabled = false; });
+    });
+  }
 
   $('rvcPickRootBtn').addEventListener('click', async () => {
     if (!window.desktopAPI) return;
@@ -1203,10 +1497,13 @@ function initRvcControls() {
     rvcBridge.pendingOn = false;
     rvcBridge.starting = false;
     rvcBridge.startingTask = null;
+    rvcBridge.switching = false;
     if (window.desktopAPI) await window.desktopAPI.rvcStop();
-    rvcBridge.port = 0; rvcBridge.inferMsText = '';
+    rvcBridge.port = 0; rvcBridge.loadedModelPath = ''; rvcBridge.inferMsText = '';
+    rvcBridge.warmInfo = null; rvcBridge.memInfo = null;
     syncRvcUi();
-    toast('RVC 引擎已停止', '后台推理进程已退出，显存/内存已释放');
+    renderRvcWarmPanel();
+    toast('RVC 引擎已停止', '后台推理进程已退出，全部预热模型与显存/内存已释放');
   });
   syncRvcControlsUi();
   syncRvcUi();
@@ -1310,18 +1607,20 @@ function syncTopButtons() {
   $('inRecSwitch').setAttribute('aria-checked', state.inRecOn ? 'true' : 'false');
   $('outPlaySwitch').setAttribute('aria-checked', state.outPlayOn ? 'true' : 'false');
   $('dspSwitch').setAttribute('aria-checked', state.dspOn ? 'true' : 'false');
-  const loadingUi = rvcBridge.starting && rvcBridge.pendingOn;
+  const switchingUi = rvcBridge.switching && state.rvcOn;
+  const loadingUi = (rvcBridge.starting && rvcBridge.pendingOn) || switchingUi;
   const rvcSw = $('rvcSwitch');
   rvcSw.setAttribute('aria-checked', state.rvcOn ? 'true' : 'false');
   rvcSw.classList.toggle('is-loading', loadingUi);
   rvcSw.setAttribute('aria-busy', loadingUi ? 'true' : 'false');
   const rvcItem = document.querySelector('[data-toggle-switch="rvcSwitch"]');
-  if (rvcItem) rvcItem.title = loadingUi ? 'RVC 模型加载中…点击关闭 RVC 变声通道（模型继续加载）' : '开启 / 关闭 RVC AI 模型变声';
+  if (rvcItem) rvcItem.title = switchingUi ? 'RVC 模型切换中…点击关闭 RVC 变声通道' : (loadingUi ? 'RVC 模型加载中…点击关闭 RVC 变声通道（模型继续加载）' : '开启 / 关闭 RVC AI 模型变声');
   $('denoiseSwitch').setAttribute('aria-checked', state.aiDenoise ? 'true' : 'false');
   let connTxt = '变声运行中', ok = true;
   if (!state.inRecOn && !state.outPlayOn) { connTxt = '设备通路已关'; ok = false; }
   else if (!state.inRecOn) { connTxt = '输入录制已停'; ok = false; }
   else if (!state.outPlayOn) { connTxt = '输出播放已停'; ok = false; }
+  else if (switchingUi) { connTxt = 'RVC 模型切换中'; ok = true; }
   else if (loadingUi) { connTxt = 'RVC 启动中（点击可关通道）'; ok = true; }
   else if (state.dspOn && state.rvcOn) { connTxt = 'DSP + RVC 变声中'; ok = true; }
   else if (state.rvcOn) { connTxt = 'RVC 变声运行中'; ok = true; }
@@ -1392,7 +1691,7 @@ const switchActions = {
   inRecSwitch: () => setInRecOn(!state.inRecOn),
   outPlaySwitch: () => setOutPlayOn(!state.outPlayOn),
   dspSwitch: () => { setDspOn(!state.dspOn); },
-  rvcSwitch: () => { setRvcOn(rvcBridge.pendingOn || state.rvcOn ? false : true); },
+  rvcSwitch: () => { setRvcOn(rvcBridge.pendingOn || state.rvcOn || rvcBridge.switching ? false : true); },
   denoiseSwitch: () => toggleDenoise(),
 };
 
@@ -1445,8 +1744,9 @@ function fmtParamNum(k, v) {
 /** 把用户在管理模式保存的内置预设参数覆盖合并到内置预设定义上 */
 function applyBuiltinOverride(p) {
   const ov = state.builtinOverrides && state.builtinOverrides[p.id];
-  if (!ov || typeof ov !== 'object') return { ...p, params: { ...BASE_PARAMS, ...p.params } };
-  const out = { ...p, params: { ...BASE_PARAMS, ...p.params, ...(ov.params || {}) } };
+  if (!ov || typeof ov !== 'object') return { ...p, params: { ...BASE_PARAMS, ...p.params }, rvc: normalizePresetRvc(p.rvc) };
+  const out = { ...p, params: { ...BASE_PARAMS, ...p.params, ...(ov.params || {}) }, rvc: ('rvc' in ov) ? normalizePresetRvc(ov.rvc) : normalizePresetRvc(p.rvc) };
+  out.dspOn = typeof ov.dspOn === 'boolean' ? ov.dspOn : (typeof p.dspOn === 'boolean' ? p.dspOn : true);
   if (typeof ov.cn === 'string' && ov.cn.trim()) out.cn = ov.cn;
   if (typeof ov.sub === 'string') out.sub = ov.sub;
   if (typeof ov.img === 'string' && ov.img.startsWith('data:image/')) { out.img = ov.img; out.hasCustomIcon = true; out.bg = ov.bg || 'rgba(99,102,241,.12)'; }
@@ -1486,8 +1786,10 @@ function buildPresetsView() {
     card.type = 'button';
     card.className = 'v-card' + (state.mode === 'preset' && state.selectedPresetId === p.id ? ' sel' : '');
     card.dataset.vid = p.id;
-    const sub = p.isCustom ? presetSummary(p.params) : (p.sub || '');
-    card.innerHTML = `<span class="v-check">${icon('check')}</span><button type="button" class="v-edit-btn" data-edit-preset="${p.id}" title="修改该预设的参数、名称与图标">编辑</button><button type="button" class="v-del-btn" data-del-preset="${p.id}" title="删除预设（30天内可恢复）">${MINUS_SVG}</button><div class="v-icon-box" style="background:${p.bg};"><img class="${p.hasCustomIcon ? 'v-icon custom-photo' : 'v-icon'}" src="${p.img}" alt="${escapeHtml(p.cn)}"></div><div class="v-name">${escapeHtml(p.cn)}</div><div class="v-sub">${escapeHtml(sub)}</div>`;
+    const hasRvcBind = Boolean(p.rvc && p.rvc.enabled);
+    const sub = hasRvcBind && p.isCustom ? (presetSummary(p.params) + ' · RVC') : (p.isCustom ? presetSummary(p.params) : (p.sub || ''));
+    card.title = hasRvcBind ? '切换到该预设会自动加载/切换绑定的 RVC 模型并开启 RVC 声道' : '切换到该预设会关闭 RVC 声道，使用纯 DSP 参数';
+    card.innerHTML = `<span class="v-check">${icon('check')}</span><button type="button" class="v-edit-btn" data-edit-preset="${p.id}" title="修改该预设的参数、RVC 绑定、名称与图标">编辑</button><button type="button" class="v-del-btn" data-del-preset="${p.id}" title="删除预设（30天内可恢复）">${MINUS_SVG}</button><div class="v-icon-box" style="background:${p.bg};"><img class="${p.hasCustomIcon ? 'v-icon custom-photo' : 'v-icon'}" src="${p.img}" alt="${escapeHtml(p.cn)}"></div><div class="v-name">${escapeHtml(p.cn)}${hasRvcBind ? '<span class="preset-rvc-pill">RVC</span>' : ''}</div><div class="v-sub">${escapeHtml(sub)}</div>`;
     card.querySelector('.v-del-btn').addEventListener('click', e => {
       e.stopPropagation();
       deletePresetById(p.id);
@@ -1523,8 +1825,9 @@ function uniquePresetName(raw, excludeId) {
   return name;
 }
 
-function saveCustomPreset(rawName, iconOpt) {
+function saveCustomPreset(rawName, iconOpt, bindOpt) {
   const opt = iconOpt || {};
+  const bopt = bindOpt || {};
   const name = uniquePresetName(rawName);
   const p = {
     id: 'u_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
@@ -1533,6 +1836,8 @@ function saveCustomPreset(rawName, iconOpt) {
     params: { ...state.params },
     fxStyleId: state.fxStyleId || 'default',
     bg: opt.bg || 'rgba(99,102,241,.12)', img: opt.img || CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(opt.hasCustomIcon), isCustom: true,
+    rvc: normalizePresetRvc('rvc' in bopt ? bopt.rvc : defaultRvcPresetCfg(state.rvcOn)),
+    dspOn: typeof bopt.dspOn === 'boolean' ? bopt.dspOn : state.dspOn,
   };
   state.customPresets.push(p);
   state.selectedPresetId = p.id;
@@ -1566,7 +1871,7 @@ function deletePresetById(id) {
   state.presetTrash.push({
     key: 'tr_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
     origin,
-    preset: { id: src.id, cn: src.cn, sub: src.sub || '', params: { ...BASE_PARAMS, ...src.params }, fxStyleId: src.isCustom ? (src.fxStyleId || 'default') : src.id, bg: src.bg, img: src.img, hasCustomIcon: Boolean(src.hasCustomIcon) },
+    preset: { id: src.id, cn: src.cn, sub: src.sub || '', params: { ...BASE_PARAMS, ...src.params }, fxStyleId: src.isCustom ? (src.fxStyleId || 'default') : src.id, bg: src.bg, img: src.img, hasCustomIcon: Boolean(src.hasCustomIcon), rvc: normalizePresetRvc(src.rvc), dspOn: typeof src.dspOn === 'boolean' ? src.dspOn : true },
     deletedAt: Date.now(),
   });
   if (state.selectedPresetId === id) state.selectedPresetId = null;
@@ -1591,6 +1896,7 @@ function restoreTrashItem(key) {
       cn: uniquePresetName(p.cn), name: p.cn,
       sub: presetSummary(p.params), params: { ...BASE_PARAMS, ...p.params },
       fxStyleId: p.fxStyleId || 'default', bg: p.bg || 'rgba(99,102,241,.12)', img: p.img || CUSTOM_PRESET_IMG, hasCustomIcon: Boolean(p.hasCustomIcon), isCustom: true,
+      rvc: normalizePresetRvc(p.rvc), dspOn: typeof p.dspOn === 'boolean' ? p.dspOn : true,
     });
   }
   state.presetTrash.splice(idx, 1);
@@ -1642,7 +1948,7 @@ $('trashList').addEventListener('click', e => {
 
 // ---------------- 新增预设弹窗（内置调音台） ----------------
 let tunerSnap = null, tunerPitchSlider = null;
-let tunerEditId = null, tunerHasCustomIcon = false;
+let tunerEditId = null, tunerHasCustomIcon = false, tunerRvcDraft = null;
 let tunerCustomImg = null, tunerDefaultImg = CUSTOM_PRESET_IMG, tunerDefaultBg = 'rgba(99,102,241,.12)';
 const tunerProSliders = {};
 function isTunerOpen() {
@@ -1691,6 +1997,24 @@ function initTunerControls() {
   $('uploadTunerIconBtn').addEventListener('click', () => $('tunerIconFileInput').click());
   $('clearTunerIconBtn').addEventListener('click', () => { tunerCustomImg = null; tunerHasCustomIcon = false; syncTunerIconPreview(); });
   $('tunerIconFileInput').addEventListener('change', e => { handleTunerIconFile(e.target.files && e.target.files[0]); });
+  if ($('tunerRvcEnabled')) {
+    $('tunerRvcEnabled').addEventListener('change', () => {
+      if (!tunerRvcDraft) tunerRvcDraft = defaultRvcPresetCfg(true);
+      tunerRvcDraft.enabled = $('tunerRvcEnabled').checked;
+      syncTunerRvcUi();
+    });
+    $('tunerRvcModelSelect').addEventListener('change', () => {
+      if (!tunerRvcDraft) return;
+      const v = $('tunerRvcModelSelect').value;
+      tunerRvcDraft.modelPath = v;
+      tunerRvcDraft.modelFile = rvcBasename(v);
+    });
+    $('tunerRvcPitchNum').addEventListener('input', () => {
+      if (!tunerRvcDraft) return;
+      const v = Number($('tunerRvcPitchNum').value);
+      if (Number.isFinite(v)) tunerRvcDraft.pitch = Math.max(-12, Math.min(12, v));
+    });
+  }
   syncTunerIconPreview();
 }
 
@@ -1753,12 +2077,69 @@ function syncTunerSliders() {
   PRO_FIELDS.forEach(f => { const el = $('t_pv_' + f.k); if (el && document.activeElement !== el) el.value = fmtParamNum(f.k, state.params[f.k]); });
 }
 
+/** 填充弹窗内绑定的 RVC 模型下拉框，并保证草稿中的模型路径总有可显示选项 */
+function populateTunerRvcModels() {
+  const sel = $('tunerRvcModelSelect');
+  if (!sel) return;
+  const draft = tunerRvcDraft || defaultRvcPresetCfg(false);
+  let wantPath = '';
+  if (draft.modelFile) {
+    const byFile = rvcModelsCache.find(m => m.fileName === draft.modelFile);
+    if (byFile) wantPath = byFile.pthPath;
+  }
+  if (!wantPath && draft.modelPath) {
+    const byPath = rvcModelsCache.find(m => m.pthPath === draft.modelPath);
+    wantPath = byPath ? byPath.pthPath : draft.modelPath;
+  }
+  sel.innerHTML = '';
+  for (const m of rvcModelsCache) {
+    const opt = document.createElement('option');
+    opt.value = m.pthPath;
+    opt.textContent = m.label + (m.source === 'builtin' ? '（内置）' : m.source === 'imported' ? '（导入）' : '');
+    sel.appendChild(opt);
+  }
+  if (wantPath && !rvcModelsCache.some(m => m.pthPath === wantPath)) {
+    const opt = document.createElement('option');
+    opt.value = wantPath;
+    opt.textContent = rvcBasename(wantPath) || wantPath;
+    sel.appendChild(opt);
+  }
+  if (wantPath) sel.value = wantPath;
+}
+
+function syncTunerRvcUi() {
+  if (!$('tunerRvcEnabled')) return;
+  const d = tunerRvcDraft || defaultRvcPresetCfg(false);
+  $('tunerRvcEnabled').checked = Boolean(d.enabled);
+  $('tunerRvcFields').style.display = d.enabled ? '' : 'none';
+  $('tunerRvcPitchNum').value = String(Math.round(typeof d.pitch === 'number' && Number.isFinite(d.pitch) ? d.pitch : state.rvcPitch));
+  populateTunerRvcModels();
+}
+
+function buildRvcCfgFromTunerInputs() {
+  if (!$('tunerRvcEnabled') || !$('tunerRvcEnabled').checked) return { enabled: false };
+  const out = defaultRvcPresetCfg(true);
+  const mp = ($('tunerRvcModelSelect') && $('tunerRvcModelSelect').value) || (tunerRvcDraft && tunerRvcDraft.modelPath) || state.rvcModelPath || '';
+  out.modelPath = mp;
+  out.modelFile = rvcBasename(mp);
+  const pv = Number($('tunerRvcPitchNum').value);
+  out.pitch = Number.isFinite(pv) ? Math.max(-12, Math.min(12, Math.round(pv))) : out.pitch;
+  return out;
+}
+
 /** 打开调音弹窗：editId 为空时新建预设；传入已有预设 ID 时进入编辑模式并实时预览修改 */
 function openTunerPresetDialog(editId) {
   const targetId = typeof editId === 'string' ? editId : null;
   tunerSnap = { params: { ...state.params }, fxStyleId: state.fxStyleId, selectedPresetId: state.selectedPresetId, dspOn: state.dspOn };
   const editP = targetId ? findPreset(targetId) : null;
   tunerEditId = editP ? editP.id : null;
+  if (editP) {
+    tunerRvcDraft = (editP.rvc && editP.rvc.enabled) ? normalizePresetRvc(editP.rvc) : defaultRvcPresetCfg(false);
+    $('tunerDspEnabled').checked = typeof editP.dspOn === 'boolean' ? editP.dspOn : editP.id !== 'p_origin';
+  } else {
+    tunerRvcDraft = defaultRvcPresetCfg(state.rvcOn);
+    $('tunerDspEnabled').checked = state.dspOn;
+  }
   $('tunerIconFileInput').value = '';
   if (editP) {
     state.params = { ...BASE_PARAMS, ...editP.params };
@@ -1789,6 +2170,8 @@ function openTunerPresetDialog(editId) {
   $('presetTunerDialog').classList.remove('hidden-x');
   syncTunerIconPreview();
   syncTunerSliders();
+  syncTunerRvcUi();
+  refreshRvcEnvironment(false).then(() => { if (isTunerOpen() && tunerRvcDraft) syncTunerRvcUi(); });
   setTimeout(() => { $('tunerPresetNameInput').focus(); $('tunerPresetNameInput').select(); }, 30);
 }
 
@@ -1802,42 +2185,52 @@ function closeTunerPresetDialog(restore) {
   }
   tunerSnap = null;
   tunerEditId = null;
+  tunerRvcDraft = null;
   $('presetTunerDialog').classList.add('hidden-x');
 }
 
 function confirmTunerPresetDialog() {
   const iconOpt = { img: tunerCustomImg || tunerDefaultImg, bg: tunerCustomImg ? 'rgba(99,102,241,.12)' : tunerDefaultBg, hasCustomIcon: tunerHasCustomIcon };
+  const rvcCfg = buildRvcCfgFromTunerInputs();
+  const dspOnVal = $('tunerDspEnabled') ? Boolean($('tunerDspEnabled').checked) : true;
   if (!tunerEditId) {
-    const p = saveCustomPreset($('tunerPresetNameInput').value, iconOpt);
+    const p = saveCustomPreset($('tunerPresetNameInput').value, iconOpt, { rvc: rvcCfg, dspOn: dspOnVal });
     tunerSnap = null;
+    tunerRvcDraft = null;
     $('presetTunerDialog').classList.add('hidden-x');
     state.presetManageMode = false;
     buildPresetsView(); refreshPresetSelection(); updateSyncTag();
-    toast('已保存新预设', p.cn);
+    toast('已保存新预设', p.cn + (rvcCfg.enabled ? '（已绑定 RVC 模型）' : '（纯 DSP / 关闭 RVC 声道）'));
+    selectPreset(p.id, true);
     return;
   }
   const params = { ...state.params };
   const ci = state.customPresets.findIndex(x => x.id === tunerEditId);
   const bi = ci < 0 ? PRESETS.find(x => x.id === tunerEditId) : null;
+  let savedId = tunerEditId;
   if (ci >= 0) {
     const p = state.customPresets[ci];
     const name = uniquePresetName($('tunerPresetNameInput').value, p.id);
-    Object.assign(p, { cn: name, name, sub: presetSummary(params), params, fxStyleId: state.fxStyleId || p.fxStyleId || 'default', img: iconOpt.img, bg: iconOpt.bg, hasCustomIcon: iconOpt.hasCustomIcon });
+    Object.assign(p, { cn: name, name, sub: presetSummary(params), params, fxStyleId: state.fxStyleId || p.fxStyleId || 'default', img: iconOpt.img, bg: iconOpt.bg, hasCustomIcon: iconOpt.hasCustomIcon, rvc: rvcCfg, dspOn: dspOnVal });
     state.selectedPresetId = p.id;
+    savedId = p.id;
     toast('已保存预设修改', name);
   } else if (bi) {
     const name = String($('tunerPresetNameInput').value || '').trim().slice(0, 20) || bi.cn;
-    state.builtinOverrides[bi.id] = { cn: name, sub: presetSummary(params), params, img: iconOpt.img, bg: iconOpt.bg, hasCustomIcon: iconOpt.hasCustomIcon };
+    state.builtinOverrides[bi.id] = { cn: name, sub: presetSummary(params), params, img: iconOpt.img, bg: iconOpt.bg, hasCustomIcon: iconOpt.hasCustomIcon, rvc: rvcCfg, dspOn: dspOnVal };
     state.fxStyleId = bi.id;
     state.selectedPresetId = bi.id;
+    savedId = bi.id;
     toast('已更新预设设置', name);
   }
   tunerSnap = null;
   tunerEditId = null;
+  tunerRvcDraft = null;
   $('presetTunerDialog').classList.add('hidden-x');
   state.presetManageMode = false;
   applyParamsToAudio(true); syncParamsToAllSliders();
   buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
+  selectPreset(savedId, true);
 }
 
 /** 编辑内置预设时一键清除其自定义覆盖，恢复出厂参数 */
@@ -1846,12 +2239,11 @@ function restoreTunerBuiltinDefault() {
   const def = PRESETS.find(x => x.id === tunerEditId);
   if (!def) return;
   delete state.builtinOverrides[tunerEditId];
-  state.params = { ...BASE_PARAMS, ...def.params };
-  state.fxStyleId = def.id;
-  state.selectedPresetId = def.id;
   tunerSnap = null;
   tunerEditId = null;
+  tunerRvcDraft = null;
   $('presetTunerDialog').classList.add('hidden-x');
+  selectPreset(def.id, false);
   applyParamsToAudio(true); syncParamsToAllSliders(); updateParamLabels();
   buildPresetsView(); refreshPresetSelection(); updateSyncTag(); saveState();
   toast('已恢复默认参数', def.cn);
@@ -1862,32 +2254,54 @@ function refreshPresetSelection() {
     el.classList.toggle('sel', state.mode === 'preset' && state.selectedPresetId === el.dataset.vid);
   });
 }
+
+/** 将预设携带的 RVC 参数写入运行态 state，并解析出本机可用的模型路径 */
+function applyPresetRvcParamsToState(rc) {
+  if (typeof rc.pitch === 'number' && Number.isFinite(rc.pitch)) state.rvcPitch = Math.max(-12, Math.min(12, rc.pitch));
+  if (typeof rc.formant === 'number' && Number.isFinite(rc.formant)) state.rvcFormant = Math.max(-6, Math.min(6, rc.formant));
+  if (typeof rc.indexRate === 'number' && Number.isFinite(rc.indexRate)) state.rvcIndexRate = Math.max(0, Math.min(1, rc.indexRate));
+  if (['rmvpe', 'fcpe', 'pm'].includes(rc.f0Method)) state.rvcF0Method = rc.f0Method;
+  if ([0.15, 0.2, 0.25, 0.3].includes(rc.blockTime)) state.rvcBlockTime = rc.blockTime;
+  if (typeof rc.rmsMixRate === 'number' && Number.isFinite(rc.rmsMixRate)) state.rvcRmsMixRate = Math.max(0, Math.min(1, rc.rmsMixRate));
+
+  rvcBridge.desiredModelFile = rc.modelFile || '';
+  let m = rc.modelFile ? rvcModelsCache.find(x => x.fileName === rc.modelFile) : null;
+  if (!m && rc.modelPath) m = rvcModelsCache.find(x => x.pthPath === rc.modelPath);
+  if (m) {
+    state.rvcModelPath = m.pthPath;
+    rvcBridge.desiredModelFile = '';
+  } else if (rc.modelPath) {
+    state.rvcModelPath = rc.modelPath;
+  }
+}
+
 function selectPreset(id, fromClick) {
   const p = findPreset(id);
   if (!p) return;
   state.params = { ...BASE_PARAMS, ...p.params };
   state.selectedPresetId = id;
   state.fxStyleId = p.isCustom ? (p.fxStyleId || 'default') : id;
-  // 「原声输出」预设同时关闭 DSP 与 RVC 变声；RVC 开启时切换其它预设不强行叠加 DSP，避免双重处理
-  if (id === 'p_origin') {
-    state.dspOn = false;
-    if (state.rvcOn) setRvcOn(false); else state.rvcOn = false;
-  } else if (!state.rvcOn) {
-    state.dspOn = true;
-  }
-  if (id === 'v_buddha') {
-    // 新版如来默认直接走 RVC 音色 + 殿音 DSP 回音叠加：点击卡片即拉起内置自研模型，RVC 不可用时回落纯 DSP 并提示
-    state.rvcPitch = -4; state.rvcFormant = 0; state.rvcIndexRate = 0; state.rvcF0Method = 'rmvpe'; state.rvcBlockTime = 0.25; state.rvcRmsMixRate = 0.5;
-    const bm = pickDefaultBuddhaModel(rvcModelsCache);
-    if (bm) state.rvcModelPath = bm.pthPath;
-    state.dspOn = true;
+  const rc = (p.rvc && p.rvc.enabled) ? normalizePresetRvc(p.rvc) : null;
+  // 预设自带 DSP 开关（原声默认关、其余默认开）；RVC 由预设自身绑定配置决定
+  state.dspOn = typeof p.dspOn === 'boolean' ? p.dspOn : (id !== 'p_origin');
+  if (rc) {
+    // 预设带 RVC：套用绑定的模型与 RVC 参数并开启 RVC 声道（已开 RVC 且模型不同则走热切换模型）
+    applyPresetRvcParamsToState(rc);
+    if (typeof syncRvcControlsUi === 'function') syncRvcControlsUi();
     if (fromClick) {
+      const clickedPresetId = id;
       setRvcOn(true).then(ok => {
-        if (!ok) toast('已先按纯 DSP 如来输出', 'RVC 引擎未启动成功：可在下方卡片点「选择 RVC 目录」指定环境后再开启 RVC 开关');
+        // 仅当用户仍停留在该预设且通道确实没开时才提示回落纯 DSP
+        if (!ok && state.selectedPresetId === clickedPresetId && !state.rvcOn) {
+          toast('已先按纯 DSP「' + p.cn + '」输出', 'RVC 引擎未启动成功：可在下方 RVC 卡片点「选择 RVC 目录」指定环境后再开启 RVC 开关');
+        }
       });
-    } else if (state.rvcOn) {
-      scheduleRvcConfigSync(true);
+    } else if (state.rvcOn && rvcBridge.port) {
+      setRvcOn(true);
     }
+  } else {
+    // 预设不带 RVC：关闭 RVC 声道走纯 DSP；已加载模型按预热上限在后台热待命，不杀进程
+    setRvcOn(false);
     if (typeof syncRvcControlsUi === 'function') syncRvcControlsUi();
   }
   syncParamsToAllSliders();
@@ -2506,6 +2920,13 @@ window.__appSmokeTest = async function () {
     out.buddhaCleanOk = Boolean(bpPreset) && bpPreset.params.reverb <= 30 && bpPreset.params.delay <= 15 && bpPreset.params.bright > 0 && bpPreset.params.compress <= 25 && getFxStyleMeta('v_buddha').revWetScale < 1;
     selectPreset('v_buddha', false);
     out.buddhaStackPresetOk = state.dspOn === true && state.rvcPitch === -4 && state.params.reverb === 24 && state.params.delay === 12;
+    state.rvcOn = true; applyOutputGains(true);
+    selectPreset('v_hel', false); applyOutputGains(true);
+    const helClosesRvc = state.rvcOn === false && state.dspOn === true && rvcOutGain.gain.value === 0 && micSourceGain.gain.value === 1 && Math.abs(curRatio - Math.pow(2, 8/12)) < 1e-6;
+    state.rvcOn = true; applyOutputGains(true);
+    selectPreset('v_belial', false); applyOutputGains(true);
+    const belialClosesRvc = state.rvcOn === false && state.dspOn === true && rvcOutGain.gain.value === 0 && micSourceGain.gain.value === 1;
+    out.presetSwitchRvcOffOk = helClosesRvc && belialClosesRvc;
     Object.assign(state, { selectedPresetId: savedPresetSnap.sel, params: savedPresetSnap.params, fxStyleId: savedPresetSnap.fx, dspOn: savedPresetSnap.dspOn, rvcOn: savedPresetSnap.rvcOn });
     syncParamsToAllSliders(); applyParamsToAudio(true); syncTopButtons(); refreshPresetSelection(); updateSyncTag();
     const tbEl = document.querySelector('.win-titlebar');
@@ -2521,7 +2942,20 @@ window.__appSmokeTest = async function () {
       params: { ...state.params }, sel: state.selectedPresetId, fx: state.fxStyleId, dspOn: state.dspOn, rvcOn: state.rvcOn,
       custom: state.customPresets.slice(), mode: state.mode, hidden: state.hiddenBuiltinIds.slice(), trash: state.presetTrash.slice(), overrides: { ...state.builtinOverrides },
     };
+    const origSetRvcOnFn = setRvcOn;
     try {
+      // 自检中拦截 RVC 启停为纯状态桩，避免弹窗保存触发真实 Python 启动；恢复在 finally 完成
+      const stubRvcCalls = [];
+      setRvcOn = function(on) {
+        on = Boolean(on);
+        stubRvcCalls.push(on);
+        state.rvcOn = on;
+        applyOutputGains(true);
+        applyParamsToAudio(true);
+        syncTopButtons();
+        syncRvcUi();
+        return Promise.resolve(true);
+      };
       state.customPresets = []; state.hiddenBuiltinIds = []; state.presetTrash = []; state.builtinOverrides = {};
       state.mode = 'preset';
       // 1. Manage mode: built-in cards also get '-' delete button, edit button and + 新增 card appears
@@ -2629,7 +3063,71 @@ window.__appSmokeTest = async function () {
       out.editPresetOk = builtinEditOpened && builtinOverrideOk && builtinDefaultRestored && customInPlaceOk && consoleDialogOk && consoleSavedOk;
       out.customDbg = { builtinDelCount, addCardOk, editBtnCount, builtinDeleted, defaultLoaded, editedLive, cancelRestored, savedAfterConfirm, bothInTrash, trashRows, bothRestored, iconHandled, previewIsData, iconSaved, iconRestoreOk, expiryOk, builtinEditOpened, builtinOverrideOk, builtinDefaultRestored, customInPlaceOk, consoleDialogOk, consoleSavedOk };
       out.customOk = builtinDelCount === 4 && addCardOk && builtinDeleted && defaultLoaded && editedLive && cancelRestored && savedAfterConfirm && bothInTrash && trashRows === 2 && bothRestored && iconHandled && previewIsData && iconSaved && iconRestoreOk && expiryOk && out.editPresetOk;
+
+      // 预设级 RVC 绑定：带 RVC 预设切模型/参数并开 RVC 声道；切到另一个带 RVC 预设换模型；切到不带 RVC 预设关 RVC 声道
+      const fakeA = '/tmp/vps_test_voice_a.pth', fakeB = '/tmp/vps_test_voice_b.pth';
+      const savedModelsCache = rvcModelsCache.slice();
+      rvcModelsCache.push({ pthPath: fakeA, fileName: 'vps_test_voice_a.pth', label: '测试模型A', indexPath: '', source: 'imported' }, { pthPath: fakeB, fileName: 'vps_test_voice_b.pth', label: '测试模型B', indexPath: '', source: 'imported' });
+      const mkBind = (id, cn, mp, rPitch, dspFlag) => ({
+        id, cn, name: cn, sub: '', params: { ...BASE_PARAMS, pitch: 3 }, fxStyleId: id, bg: 'rgba(99,102,241,.12)', img: CUSTOM_PRESET_IMG, isCustom: true,
+        dspOn: dspFlag,
+        rvc: normalizePresetRvc({ enabled: true, modelPath: mp, modelFile: rvcBasename(mp), pitch: rPitch, formant: 0.5, indexRate: 0.2, f0Method: 'rmvpe', blockTime: 0.25, rmsMixRate: 0.6 }),
+      });
+      const pA = mkBind('u_test_rvc_a', '测试模型A', fakeA, 5, true);
+      const pB = mkBind('u_test_rvc_b', '测试模型B', fakeB, 8, true);
+      state.customPresets.push(pA, pB);
+      buildPresetsView();
+      const cardPillOk = Boolean(document.querySelector('#voiceGrid .v-card[data-vid="u_test_rvc_a"] .preset-rvc-pill'));
+
+      stubRvcCalls.length = 0;
+      selectPreset(pA.id, true);
+      const aApplied = state.rvcOn === true && state.dspOn === true && state.rvcModelPath === fakeA && state.rvcPitch === 5 && curRatio === 1 && stubRvcCalls.slice(-1)[0] === true;
+
+      stubRvcCalls.length = 0;
+      selectPreset(pB.id, true);
+      const bModelSwitched = state.rvcOn === true && state.rvcModelPath === fakeB && state.rvcPitch === 8 && curRatio === 1 && stubRvcCalls.slice(-1)[0] === true;
+
+      stubRvcCalls.length = 0;
+      selectPreset('v_hel', true);
+      applyOutputGains(true);
+      const helOffAfterB = state.rvcOn === false && state.dspOn === true && stubRvcCalls.slice(-1)[0] === false && rvcOutGain.gain.value === 0 && Math.abs(curRatio - Math.pow(2, 8 / 12)) < 1e-6;
+
+      // 编辑预设 B 去掉 RVC 绑定后，预设自身变为不带 RVC
+      openTunerPresetDialog(pB.id);
+      const editDialogLoadedRvc = $('tunerRvcEnabled').checked === true && $('tunerRvcPitchNum').value === '8';
+      $('tunerRvcEnabled').checked = false;
+      $('tunerRvcEnabled').dispatchEvent(new Event('change', { bubbles: true }));
+      const rvcFieldsHidden = $('tunerRvcFields').style.display === 'none';
+      confirmTunerPresetDialog();
+      const pBAfterEdit = state.customPresets.find(x => x.id === pB.id);
+      const unbindSaved = Boolean(pBAfterEdit && pBAfterEdit.rvc && pBAfterEdit.rvc.enabled === false && state.rvcOn === false);
+
+      // 编辑内置如来去掉 RVC 绑定并持久化到 builtinOverrides（随后恢复默认）
+      state.builtinOverrides.v_buddha = { params: { ...PRESETS.find(x => x.id === 'v_buddha').params }, rvc: { enabled: false }, dspOn: true };
+      const buddhaOverrideNoRvc = !findPreset('v_buddha').rvc.enabled;
+      delete state.builtinOverrides.v_buddha;
+      const buddhaRestoreDefaultRvc = findPreset('v_buddha').rvc.enabled === true;
+
+      // 预热面板渲染与内存/状态展示（注入模拟 warmInfo，不触碰真实服务）
+      const savedWarmInfo = rvcBridge.warmInfo, savedMemInfo = rvcBridge.memInfo;
+      rvcBridge.warmInfo = { limit: 2, count: 2, models: [
+        { modelPath: fakeA, active: false, weightsMB: 50, indexMB: 12, evictRank: 1 },
+        { modelPath: fakeB, active: true, weightsMB: 50, indexMB: 0, evictRank: 2 },
+      ] };
+      rvcBridge.memInfo = { rssMB: 1024 };
+      state.rvcOn = true; state.rvcModelPath = fakeB;
+      renderRvcWarmPanel();
+      const warmRows = document.querySelectorAll('#rvcWarmModelList .rvc-warm-row').length;
+      const warmOutTextOk = $('rvcWarmModelList').textContent.indexOf('正在输出声音') >= 0 && $('rvcWarmModelList').textContent.indexOf('后台热待命') >= 0 && $('rvcWarmSummaryText').textContent.indexOf('1024') >= 0;
+      rvcBridge.warmInfo = savedWarmInfo; rvcBridge.memInfo = savedMemInfo;
+      rvcModelsCache = savedModelsCache;
+      rvcBridge.desiredModelFile = '';
+      renderRvcWarmPanel();
+
+      out.presetRvcBindingOk = cardPillOk && aApplied && bModelSwitched && helOffAfterB && editDialogLoadedRvc && rvcFieldsHidden && unbindSaved && buddhaOverrideNoRvc && buddhaRestoreDefaultRvc && warmRows === 2 && warmOutTextOk;
+      out.presetRvcBindingDbg = { cardPillOk, aApplied, bModelSwitched, helOffAfterB, editDialogLoadedRvc, rvcFieldsHidden, unbindSaved, buddhaOverrideNoRvc, buddhaRestoreDefaultRvc, warmRows, warmOutTextOk };
     } finally {
+      setRvcOn = origSetRvcOnFn;
       closeTunerPresetDialog(false);
       closeTrashDialog();
       state.customPresets = snap.custom; state.selectedPresetId = snap.sel; state.fxStyleId = snap.fx; state.dspOn = snap.dspOn; state.rvcOn = snap.rvcOn;
@@ -2671,7 +3169,7 @@ window.__appSmokeTest = async function () {
     const pitchOk = Math.abs(out.fPlus12 - 440) / 440 < 0.02 && Math.abs(out.fMinus12 - 110) / 110 < 0.02 && out.envCorrMinus35 > 0.94 && out.envCorrPlus5 > 0.94;
     const driveOk = out.ratioDrive > Math.max(0.05, out.ratioClean * 20);
     out.errors = window.__jsErrors.slice();
-    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 4 && out.proFieldCount === 10 && out.cards === 4 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.rvcSwitchFeedbackOk && out.rvcDspDocUiOk && out.buddhaCleanOk && out.buddhaStackPresetOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
+    out.ok = pitchOk && driveOk && out.denoiseOk && out.presetCount === 4 && out.proFieldCount === 10 && out.cards === 4 && out.hasEarUi && out.earDefaultOff && out.hasVolSliders && out.hasSplitSwitches && out.lightThemeDefault && out.inSegCount === 24 && out.outSegCount === 24 && out.earSegCount === 24 && out.inDefaultText === '跟随系统' && out.outDefaultText === '跟随系统' && out.earDefaultText === '跟随系统' && out.heliumOk && out.gateOk && out.rvcSwitchFeedbackOk && out.rvcDspDocUiOk && out.buddhaCleanOk && out.buddhaStackPresetOk && out.presetSwitchRvcOffOk && out.presetRvcBindingOk && out.originPresetOk && out.titlebarFixedOk && out.customOk && out.accelFmtOk && out.hotkeyIpcOk && out.updateBridgeOk && out.updateAutoFlagsOff && out.errors.length === 0;
   } catch (e) {
     out.ok = false;
     out.error = String(e && e.stack || e);
@@ -2723,5 +3221,8 @@ setMode('preset');
     if (!restored) toast('RVC 自动恢复未成功', '已保留开关默认关闭，可检查 RVC 目录后手动开启');
   }
   refreshRvcEnvironment(false);
+  renderRvcWarmPanel();
+  refreshRvcHealthSnapshot();
+  setInterval(() => { if (document.visibilityState !== 'hidden') refreshRvcHealthSnapshot(); }, 4000);
   window.__appReady = true;
 })();

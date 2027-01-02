@@ -7,12 +7,15 @@ loop from realtime_gui.py, exposed over plain HTTP on 127.0.0.1 so Electron does
 need extra Python packages or sound-card permissions.
 """
 import argparse
+import gc
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -88,6 +91,7 @@ import torchaudio.transforms as tat
 from configs.config import Config
 from infer.rtrvc import RVC
 from infer.fcpe import FCPEInfer
+from tools.cuda_graph import clear_cuda_graph_cache
 
 if 'fcpe' in F0_AVAILABLE:
     _wrap = FCPEInfer.__new__(FCPEInfer)
@@ -237,65 +241,255 @@ STATE = {
     'last_ms': 0.0,
     'avg_ms': 0.0,
     'count': 0,
+    'warm_limit': 2,
 }
+
+# Warm model pool: OrderedDict maps normalized model path -> StreamEngine.
+# Order is least-recently-used (front) to most-recently-used (back).
+MODEL_CACHE = OrderedDict()
+
+
+def norm_model_path(p):
+    return os.path.normcase(os.path.abspath(str(p))) if p else ''
+
+
+def engine_weights_mb(eng):
+    cached = getattr(eng, '_weights_mb', None)
+    if cached is not None:
+        return cached
+    mb = 0.0
+    try:
+        if eng.rvc is not None and eng.rvc.net_g is not None:
+            mb = round(sum(p.numel() * p.element_size() for p in eng.rvc.net_g.parameters()) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    eng._weights_mb = mb
+    return mb
+
+
+def engine_index_mb(eng):
+    try:
+        if eng.rvc is not None and getattr(eng.rvc, 'big_npy', None) is not None:
+            return round(eng.rvc.big_npy.nbytes / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def current_rss_mb():
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),
+                    ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),
+                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t), ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t), ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                    ('PagefileUsage', ctypes.c_size_t), ('PeakPagefileUsage', ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            psapi = ctypes.WinDLL('psapi', use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
+            return None
+        out = subprocess.check_output(['ps', '-o', 'rss=', '-p', str(os.getpid())], timeout=3).decode('utf-8').strip()
+        return round(int(out.split()[0]) / 1024.0, 1)
+    except Exception:
+        return None
+
+
+def memory_info():
+    return {'rssMB': current_rss_mb(), 'cuda': DEVICE.type == 'cuda'}
+
+
+def warm_summary():
+    models = []
+    for i, (k, eng) in enumerate(list(MODEL_CACHE.items())):
+        models.append({
+            'modelPath': eng.opts.get('modelPath', ''),
+            'active': eng is STATE['engine'],
+            'weightsMB': engine_weights_mb(eng),
+            'indexMB': engine_index_mb(eng),
+            'lastUsed': round(getattr(eng, '_last_used', 0.0), 1),
+            'evictRank': i + 1,
+        })
+    active_path = STATE['engine'].opts.get('modelPath', '') if (STATE['engine'] is not None and STATE['engine'].opts) else ''
+    return {
+        'limit': int(STATE.get('warm_limit', 2)),
+        'count': len(MODEL_CACHE),
+        'activePath': active_path,
+        'models': models,
+    }
+
+
+def release_engine(eng):
+    """Free graph caches, FAISS index and tensor buffers for one cached engine (lock must be held)."""
+    rvc = getattr(eng, 'rvc', None)
+    if rvc is not None:
+        net_g = getattr(rvc, 'net_g', None)
+        if net_g is not None and not any(e is not eng and e.rvc is not None and getattr(e.rvc, 'net_g', None) is net_g for e in MODEL_CACHE.values()):
+            try:
+                clear_cuda_graph_cache(net_g)
+            except Exception:
+                pass
+        try:
+            rvc.index = None
+            rvc.big_npy = None
+        except Exception:
+            pass
+    eng.in_fp32 = None
+    eng.in_16k = None
+    eng.sola_buffer = None
+    eng.rvc = None
+
+
+def evict_oldest_until(max_count, protected_key=''):
+    """Evict least-recently-used cached models until len(MODEL_CACHE) <= max_count (never evict protected_key)."""
+    evicted = []
+    while len(MODEL_CACHE) > max_count:
+        victim_key = None
+        for k in MODEL_CACHE.keys():
+            if k != protected_key:
+                victim_key = k
+                break
+        if victim_key is None:
+            break
+        eng = MODEL_CACHE.pop(victim_key)
+        if STATE['engine'] is eng:
+            STATE['engine'] = None
+            STATE['ready'] = False
+        release_engine(eng)
+        del eng
+        evicted.append(victim_key)
+    if evicted:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print('[rvc-server] evicted %d warm model(s), warm cache now %d (limit %d)' % (len(evicted), len(MODEL_CACHE), STATE['warm_limit']), flush=True)
+    return evicted
+
+
+def touch_cached_engine(key, eng):
+    eng._last_used = time.time()
+    if key in MODEL_CACHE:
+        MODEL_CACHE.pop(key)
+    MODEL_CACHE[key] = eng
 
 
 def rebuild_engine(opts):
     t0 = time.time()
+    opts = dict(opts or {})
     with STATE['lock']:
-        cur = STATE['opts']
+        if STATE['opts'] and not opts.get('modelPath'):
+            merged = dict(STATE['opts'])
+            merged.update(opts)
+            opts = merged
+        try:
+            warm_limit = max(1, min(8, int(opts.get('warmLimit') or STATE.get('warm_limit') or 2)))
+        except Exception:
+            warm_limit = 2
+        opts['warmLimit'] = warm_limit
+        STATE['warm_limit'] = warm_limit
+        if not opts.get('modelPath'):
+            return False, 'modelPath is required'
+
+        mkey = norm_model_path(opts['modelPath'])
         eng = STATE['engine']
-        # Hot path: slider tweaks on pitch/formant/indexRate/rmsMixRate never rebuild buffers.
+        cur = STATE['opts']
+
+        # 1. Hot path: same model + same streaming geometry only updates pitch/formant/index/rms in place.
         if (
             eng is not None
             and cur is not None
             and STATE['ready']
-            and cur.get('modelPath') == opts.get('modelPath')
+            and norm_model_path(cur.get('modelPath')) == mkey
             and cur.get('indexPath') == opts.get('indexPath')
             and cur.get('blockTime') == opts.get('blockTime')
             and cur.get('crossfadeTime') == opts.get('crossfadeTime')
             and cur.get('extraTime') == opts.get('extraTime')
             and cur.get('f0Method') == opts.get('f0Method')
         ):
-            new_ir = float(opts.get('indexRate', 0.0))
-            if new_ir > 0 and not (opts.get('indexPath') and os.path.isfile(opts['indexPath'])):
-                new_ir = 0.0
             try:
+                new_ir = float(opts.get('indexRate', 0.0))
+                if new_ir > 0 and not (opts.get('indexPath') and os.path.isfile(opts['indexPath'])):
+                    new_ir = 0.0
                 eng.rvc.change_key(float(opts.get('pitch', 0)))
                 eng.rvc.change_formant(float(opts.get('formant', 0)))
                 eng.rvc.change_index_rate(new_ir)
                 eng.opts.update(opts)
                 eng.opts['indexRate'] = new_ir
                 STATE['opts'] = dict(eng.opts)
+                touch_cached_engine(mkey, eng)
+                evict_oldest_until(warm_limit, protected_key=mkey)
                 return True, ''
             except Exception as e:
                 print('[rvc-server] hot update failed, rebuilding: %r' % e, flush=True)
+
+        # 2. Non-hot rebuild (new model or geometry change). Build first on cache hit / evict LRU first on cache miss
+        # so memory never holds more than warm_limit voice models.
+        donor_rvc = eng.rvc if (eng is not None and eng.rvc is not None) else None
+        prev_engine = eng
         STATE['loading'] = True
-        STATE['ready'] = False
-        STATE['error'] = ''
-    try:
-        last = STATE['engine'].rvc if STATE['engine'] is not None else None
-        eng = StreamEngine(opts, last_rvc=last)
-        # Warm up once so first spoken syllable does not hit lazy initialization.
-        dummy = np.zeros(eng.block_frame, dtype=np.float32)
-        for _ in range(2):
-            eng.feed(dummy)
-        eng.reset()
-        with STATE['lock']:
-            STATE['engine'] = eng
-            STATE['opts'] = dict(opts)
-            STATE['ready'] = True
-            STATE['loading'] = False
-        print('[rvc-server] model ready: %s (%.2fs, device=%s)' % (os.path.basename(opts['modelPath']), time.time() - t0, DEVICE), flush=True)
-        return True, ''
-    except Exception as e:
-        tb = traceback.format_exc()
-        with STATE['lock']:
+        try:
+            if mkey in MODEL_CACHE:
+                cached_eng = MODEL_CACHE[mkey]
+                new_eng = StreamEngine(opts, last_rvc=cached_eng.rvc)
+            else:
+                # Evict oldest cached models BEFORE loading new weights to cap peak memory.
+                if len(MODEL_CACHE) >= warm_limit:
+                    evict_oldest_until(warm_limit - 1)
+                donor_rvc = donor_rvc or (next(iter(MODEL_CACHE.values())).rvc if MODEL_CACHE else None)
+                new_eng = StreamEngine(opts, last_rvc=donor_rvc)
+            dummy = np.zeros(new_eng.block_frame, dtype=np.float32)
+            for _ in range(2):
+                new_eng.feed(dummy)
+            new_eng.reset()
+        except Exception as e:
+            tb = traceback.format_exc()
             STATE['loading'] = False
             STATE['error'] = str(e)[:500]
-            # If first build failed, try non-half fallback on CUDA OOM/dtype issues.
-        print('[rvc-server] build failed:\n%s' % tb, flush=True)
-        return False, str(e)[:500]
+            # Recover STATE['engine'] to a still-cached engine if the previous one was evicted.
+            if prev_engine is not None and prev_engine not in MODEL_CACHE.values() and MODEL_CACHE:
+                STATE['engine'] = next(reversed(MODEL_CACHE.values()))
+                STATE['opts'] = dict(STATE['engine'].opts)
+                STATE['ready'] = True
+            elif prev_engine is None and STATE['engine'] is None and MODEL_CACHE:
+                STATE['engine'] = next(reversed(MODEL_CACHE.values()))
+                STATE['opts'] = dict(STATE['engine'].opts)
+                STATE['ready'] = True
+            print('[rvc-server] build failed:\n%s' % tb, flush=True)
+            return False, str(e)[:500]
+
+        if mkey in MODEL_CACHE:
+            old_wrapper = MODEL_CACHE.pop(mkey)
+            # net_g is shared with new_eng; drop only the old wrapper's buffers and index refs.
+            if old_wrapper is not prev_engine:
+                release_engine(old_wrapper)
+            del old_wrapper
+        touch_cached_engine(mkey, new_eng)
+        STATE['engine'] = new_eng
+        STATE['opts'] = dict(opts)
+        STATE['ready'] = True
+        STATE['loading'] = False
+        STATE['error'] = ''
+        if len(MODEL_CACHE) > warm_limit:
+            evict_oldest_until(warm_limit, protected_key=mkey)
+        rss = current_rss_mb()
+        print(
+            '[rvc-server] model ready: %s (%.2fs, device=%s, warm=%d/%d, rss=%sMB)'
+            % (os.path.basename(opts['modelPath']), time.time() - t0, DEVICE, len(MODEL_CACHE), warm_limit, rss),
+            flush=True,
+        )
+        return True, ''
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -326,24 +520,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith('/health'):
-            self._send_json(200, {
-                'ok': True,
-                'ready': STATE['ready'],
-                'loading': STATE['loading'],
-                'error': STATE['error'],
-                'device': str(DEVICE),
-                'cuda': DEVICE.type == 'cuda',
-                'isHalf': IS_HALF,
-                'f0Methods': F0_AVAILABLE,
-                'blockSamples': STATE['engine'].block_frame if STATE['engine'] else int(STATE['opts'].get('blockTime', 0.2) * MODEL_SR) if STATE['opts'] else 9600,
-                'sampleRate': MODEL_SR,
-                'current': STATE['opts'],
-                'stats': {
-                    'lastMs': round(STATE['last_ms'], 1),
-                    'avgMs': round(STATE['avg_ms'], 1),
-                    'count': STATE['count'],
-                },
-            })
+            with STATE['lock']:
+                body = {
+                    'ok': True,
+                    'ready': STATE['ready'],
+                    'loading': STATE['loading'],
+                    'error': STATE['error'],
+                    'device': str(DEVICE),
+                    'cuda': DEVICE.type == 'cuda',
+                    'isHalf': IS_HALF,
+                    'f0Methods': F0_AVAILABLE,
+                    'blockSamples': STATE['engine'].block_frame if STATE['engine'] else int(STATE['opts'].get('blockTime', 0.2) * MODEL_SR) if STATE['opts'] else 9600,
+                    'sampleRate': MODEL_SR,
+                    'current': STATE['opts'],
+                    'warm': warm_summary(),
+                    'memory': memory_info(),
+                    'stats': {
+                        'lastMs': round(STATE['last_ms'], 1),
+                        'avgMs': round(STATE['avg_ms'], 1),
+                        'count': STATE['count'],
+                    },
+                }
+            self._send_json(200, body)
         else:
             self._send_json(404, {'ok': False, 'error': 'not found'})
 
@@ -354,12 +552,52 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/config':
                 opts = json.loads(raw.decode('utf-8')) if raw else {}
                 ok, err = rebuild_engine(opts)
-                self._send_json(200 if ok else 400, {
-                    'ok': ok,
-                    'error': err,
-                    'blockSamples': STATE['engine'].block_frame if STATE['engine'] else 0,
-                    'sampleRate': MODEL_SR,
-                })
+                with STATE['lock']:
+                    payload = {
+                        'ok': ok,
+                        'error': err,
+                        'blockSamples': STATE['engine'].block_frame if STATE['engine'] else 0,
+                        'sampleRate': MODEL_SR,
+                        'modelPath': STATE['opts'].get('modelPath', '') if STATE['opts'] else '',
+                        'warm': warm_summary(),
+                        'memory': memory_info(),
+                    }
+                self._send_json(200 if ok else 400, payload)
+            elif self.path == '/unload':
+                body = json.loads(raw.decode('utf-8')) if raw else {}
+                target = norm_model_path(body.get('modelPath'))
+                removed = 0
+                with STATE['lock']:
+                    if target in MODEL_CACHE:
+                        eng = MODEL_CACHE.pop(target)
+                        was_active = STATE['engine'] is eng
+                        release_engine(eng)
+                        del eng
+                        removed = 1
+                        if was_active:
+                            # Pick another cached model as active fallback, or leave engine unloaded.
+                            if MODEL_CACHE:
+                                fb = next(reversed(MODEL_CACHE.values()))
+                                STATE['engine'] = fb
+                                STATE['opts'] = dict(fb.opts)
+                                STATE['ready'] = True
+                            else:
+                                STATE['engine'] = None
+                                STATE['ready'] = False
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        print('[rvc-server] unloaded model: %s (remaining warm=%d)' % (os.path.basename(target), len(MODEL_CACHE)), flush=True)
+                    payload = {
+                        'ok': True,
+                        'removed': removed,
+                        'unloadedPath': body.get('modelPath', '') if removed else '',
+                        'activeStillLoaded': STATE['engine'] is not None,
+                        'activeModelPath': STATE['opts'].get('modelPath', '') if (STATE['engine'] is not None and STATE['opts']) else '',
+                        'warm': warm_summary(),
+                        'memory': memory_info(),
+                    }
+                self._send_json(200, payload)
             elif self.path == '/reset':
                 with STATE['lock']:
                     if STATE['engine'] is not None:
@@ -368,29 +606,28 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/infer':
                 with STATE['lock']:
                     eng = STATE['engine']
-                if not eng or not STATE['ready']:
-                    self._send_json(503, {'ok': False, 'error': STATE['error'] or 'engine not ready'})
-                    return
-                a = np.frombuffer(raw, dtype='<f4')
-                bf = eng.block_frame
-                t0 = time.time()
-                if len(a) % bf != 0:
-                    # Pad trailing partial block with silence and trim output back to input length.
-                    pad_n = bf - (len(a) % bf)
-                    a_in = np.concatenate([a, np.zeros(pad_n, dtype=np.float32)])
-                else:
-                    a_in = a
-                outs = []
-                for off in range(0, len(a_in), bf):
-                    outs.append(eng.feed(np.ascontiguousarray(a_in[off:off + bf], dtype=np.float32)))
-                out = np.concatenate(outs)[:len(a)] if len(a) else np.zeros(0, dtype=np.float32)
-                out = np.clip(out, -1.0, 1.0)
-                dt = (time.time() - t0) * 1000.0
-                STATE['last_ms'] = dt
-                STATE['count'] += 1
-                n = STATE['count']
-                STATE['avg_ms'] = dt if n <= 2 else STATE['avg_ms'] * 0.9 + dt * 0.1
-                payload = np.ascontiguousarray(out, dtype='<f4').tobytes()
+                    if not eng or not STATE['ready']:
+                        self._send_json(503, {'ok': False, 'error': STATE['error'] or 'engine not ready'})
+                        return
+                    a = np.frombuffer(raw, dtype='<f4')
+                    bf = eng.block_frame
+                    t0 = time.time()
+                    if len(a) % bf != 0:
+                        pad_n = bf - (len(a) % bf)
+                        a_in = np.concatenate([a, np.zeros(pad_n, dtype=np.float32)])
+                    else:
+                        a_in = a
+                    outs = []
+                    for off in range(0, len(a_in), bf):
+                        outs.append(eng.feed(np.ascontiguousarray(a_in[off:off + bf], dtype=np.float32)))
+                    out = np.concatenate(outs)[:len(a)] if len(a) else np.zeros(0, dtype=np.float32)
+                    out = np.clip(out, -1.0, 1.0)
+                    dt = (time.time() - t0) * 1000.0
+                    STATE['last_ms'] = dt
+                    STATE['count'] += 1
+                    n = STATE['count']
+                    STATE['avg_ms'] = dt if n <= 2 else STATE['avg_ms'] * 0.9 + dt * 0.1
+                    payload = np.ascontiguousarray(out, dtype='<f4').tobytes()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('Content-Length', str(len(payload)))

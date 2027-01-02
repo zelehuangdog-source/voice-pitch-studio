@@ -160,6 +160,30 @@
           </div>
         </div>
 
+        <!-- 后台预热模型可视化与上限设置 -->
+        <div id="rvcWarmPanel" class="rvc-warm-panel mb-4">
+          <div class="flex items-center justify-between flex-wrap gap-2 mb-2">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-xs font-semibold">后台模型与预热</span>
+              <span class="text-[11px] text-muted-foreground" id="rvcWarmSummaryText">引擎未启动</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <label for="rvcWarmLimitSelect" class="text-[11px] text-muted-foreground" title="最多同时常驻内存/显存的 RVC 模型数量（含当前模型）。超出时自动卸载最久未使用的模型">预热模型上限</label>
+              <select id="rvcWarmLimitSelect" class="input-x" style="height:26px;padding:0 6px;font-size:12px;width:124px;">
+                <option value="1">1 个 · 最省内存</option>
+                <option value="2">2 个（默认）</option>
+                <option value="3">3 个</option>
+                <option value="4">4 个</option>
+                <option value="6">6 个</option>
+              </select>
+            </div>
+          </div>
+          <div id="rvcWarmModelList" class="rvc-warm-list"></div>
+          <div class="text-[10.5px] text-muted-foreground mt-2" style="line-height:1.5;">
+            切到带 RVC 的预设会切到它绑定的模型并开 RVC 声道；切到不带 RVC 的预设只关 RVC 声道，模型留在后台热待命。超出上限时按「最久未使用」自动卸载并释放内存（列表从上往下依次优先卸载）；点「停止引擎」或退出软件会清空全部模型。
+          </div>
+        </div>
+
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <div>
             <div class="flex items-center justify-between text-[11.5px] mb-1.5">
@@ -410,6 +434,30 @@
         <button type="button" id="uploadTunerIconBtn" class="btn btn-outline btn-xs">上传图片</button>
         <input type="file" id="tunerIconFileInput" accept="image/*" style="display:none;">
       </div>
+    </div>
+    <div class="rounded-lg border px-3 py-2.5 bg-muted/20 mb-3.5">
+      <div class="text-xs font-medium mb-2">预设变声方式（切换到此预设时自动生效）</div>
+      <div class="flex items-center gap-5 flex-wrap mb-2.5">
+        <label class="flex items-center gap-2 text-xs cursor-pointer">
+          <input type="checkbox" id="tunerDspEnabled"> 开启 DSP 变声（音效链）
+        </label>
+        <label class="flex items-center gap-2 text-xs cursor-pointer">
+          <input type="checkbox" id="tunerRvcEnabled"> 绑定 RVC 模型变声
+        </label>
+      </div>
+      <div id="tunerRvcFields" style="display:none;">
+        <div class="flex items-end gap-2.5 flex-wrap">
+          <div class="flex-1" style="min-width:200px;">
+            <div class="text-[11px] text-muted-foreground mb-1">绑定的 RVC 模型</div>
+            <select id="tunerRvcModelSelect" class="input-x" style="height:32px;font-size:12px;"></select>
+          </div>
+          <div style="width:120px;">
+            <div class="text-[11px] text-muted-foreground mb-1">RVC 音高（半音）</div>
+            <input id="tunerRvcPitchNum" type="number" min="-12" max="12" step="1" class="input-x mono-num" style="height:32px;font-size:12px;padding:0 8px;">
+          </div>
+        </div>
+      </div>
+      <div id="tunerRvcBindHint" class="text-[11px] text-muted-foreground mt-2">勾选 RVC 后切到此预设会自动加载/切换对应模型；不勾选则切到时关闭 RVC 声道走纯 DSP。保存时会一并记录当前共振峰/检索/包络等 RVC 参数。</div>
     </div>
     <div class="rounded-lg border p-3.5 bg-muted/20">
       <div class="flex items-end justify-between flex-wrap gap-2 mb-3">

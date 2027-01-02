@@ -339,6 +339,7 @@ function createRvcManager({ ipcMain, dialog, app, shell, getWindow }) {
       crossfadeTime: 0.05,
       extraTime: 1.2,
       rmsMixRate: 0.5,
+      warmLimit: 2,
     }, opts || {}, { modelPath });
     lastModelPath = modelPath;
     saveCfg();
@@ -355,6 +356,8 @@ function createRvcManager({ ipcMain, dialog, app, shell, getWindow }) {
       sampleRate: res.body.sampleRate || 48000,
       modelPath,
       health: h.body || null,
+      warm: (h.body && h.body.warm) || res.body.warm || null,
+      memory: (h.body && h.body.memory) || res.body.memory || null,
     };
   }
 
@@ -438,6 +441,16 @@ function createRvcManager({ ipcMain, dialog, app, shell, getWindow }) {
   ipcMain.handle('rvc:stop', async () => {
     killChild();
     return { ok: true };
+  });
+
+  ipcMain.handle('rvc:unload-model', async (_e, modelPath) => {
+    if (!child || !port) return { ok: false, error: 'RVC 服务尚未启动' };
+    try {
+      const res = await httpRequestJson(port, 'POST', '/unload', { modelPath: String(modelPath || '') }, 60000);
+      return res.body || { ok: false, error: 'empty response' };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) };
+    }
   });
 
   ipcMain.handle('rvc:import-model', async () => {
